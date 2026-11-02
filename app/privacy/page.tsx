@@ -1,0 +1,2 @@
+import Link from "next/link";
+export default function Privacy(){return <main className="container" style={{padding:"55px 0",maxWidth:760}}><Link href="/" className="muted">← Back</Link><h1 style={{fontSize:42}}>Privacy policy</h1><p className="muted">This page must be completed before public release. Explain what information the app and support form collect, why it is collected, how long it is retained, and how users can request deletion. Replace this placeholder with your actual policy.</p></main>}
