@@ -1,10 +1,8 @@
-
 import Link from "next/link";
 import Image from "next/image";
 import {
   Download,
   ShieldCheck,
-  Headphones,
   Music2,
   AudioLines,
   Drum,
@@ -17,15 +15,20 @@ import {
   Waves,
 } from "lucide-react";
 import { supabase } from "@/lib/supabase";
+import { isValidExternalDownloadUrl } from "@/lib/url-validator";
 
 export const dynamic = "force-dynamic";
 export const revalidate = 0;
 
 type Release = {
+  id?: string;
   version: string;
+  version_name?: string | null;
+  download_url?: string | null;
   release_notes: string | null;
   file_path: string;
   created_at: string;
+  updated_at?: string | null;
   is_active: boolean;
 };
 
@@ -35,7 +38,7 @@ async function getLatestRelease(): Promise<Release | null> {
 
   const { data, error } = await supabase
     .from("releases")
-    .select("version, release_notes, file_path, created_at, is_active")
+    .select("*")
     .eq("is_active", true)
     .order("created_at", { ascending: false })
     .limit(1)
@@ -88,9 +91,10 @@ export default async function Home() {
     getTotalDownloads(),
   ]);
 
-  // All download buttons use our tracking API
-  const downloadUrl =
-    release && supabase ? "/api/download" : null;
+  // Check if latest active release has a valid external download link
+  const rawUrl = (release?.download_url || release?.file_path || "").trim();
+  const hasActiveDownloadLink = Boolean(release && isValidExternalDownloadUrl(rawUrl));
+  const downloadUrl = hasActiveDownloadLink && supabase ? "/api/download" : null;
 
   return (
     <main className="music-site">
@@ -119,7 +123,12 @@ export default async function Home() {
             <Link href="/support">Support</Link>
           </nav>
 
-          <a href="/api/download" className="header-download">
+          <a
+            href={downloadUrl || "#updates"}
+            target={downloadUrl ? "_blank" : undefined}
+            rel={downloadUrl ? "noopener noreferrer" : undefined}
+            className="header-download"
+          >
             <Download size={17} /> Get the app
           </a>
         </div>
@@ -151,7 +160,12 @@ export default async function Home() {
 
             <div className="hero-actions">
               {downloadUrl ? (
-                <a href={downloadUrl} className="primary-download">
+                <a
+                  href={downloadUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="primary-download"
+                >
                   <Download size={20} /> Download APK
                   <ArrowUpRight size={18} />
                 </a>
@@ -292,7 +306,12 @@ export default async function Home() {
             </p>
 
             {downloadUrl ? (
-              <a href={downloadUrl} className="primary-download">
+              <a
+                href={downloadUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="primary-download"
+              >
                 <Download size={20} /> Download APK
               </a>
             ) : (
@@ -321,7 +340,11 @@ export default async function Home() {
             <span className="release-label">ACTIVEPAD ANDROID</span>
 
             <h3>
-              {release ? `Version ${release.version}` : "Coming soon"}
+              {release
+                ? release.version_name
+                  ? `${release.version_name} (v${release.version})`
+                  : `Version ${release.version}`
+                : "Coming soon"}
             </h3>
 
             <p>
@@ -335,13 +358,18 @@ export default async function Home() {
               <span>Release date</span>
               <strong>
                 {release
-                  ? new Date(release.created_at).toLocaleDateString()
+                  ? new Date(release.updated_at || release.created_at).toLocaleDateString()
                   : "Stay tuned"}
               </strong>
             </div>
 
             {downloadUrl && (
-              <a href={downloadUrl} className="release-download">
+              <a
+                href={downloadUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="release-download"
+              >
                 Download latest version <ArrowUpRight size={17} />
               </a>
             )}

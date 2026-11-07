@@ -1,31 +1,136 @@
 import { NextResponse, after } from "next/server";
 import { createClient } from "@supabase/supabase-js";
+import { isValidExternalDownloadUrl } from "@/lib/url-validator";
 
 export const dynamic = "force-dynamic";
 
+function getSupabase() {
+  const url = process.env.NEXT_PUBLIC_SUPABASE_URL;
+  const key = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY;
+
+  if (!url || !key) return null;
+
+  return createClient(url, key, {
+    auth: { persistSession: false, autoRefreshToken: false },
+  });
+}
+
+function renderUnavailableHtml(reason?: string) {
+  return `<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Activepad APK Download - Unavailable</title>
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: #0c0814;
+      color: #fff;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      min-height: 100vh;
+      margin: 0;
+      padding: 24px;
+    }
+    .card {
+      background: #181126;
+      border: 1px solid #2e1f47;
+      border-radius: 20px;
+      padding: 40px 32px;
+      max-width: 480px;
+      text-align: center;
+      box-shadow: 0 20px 60px rgba(0,0,0,0.6);
+    }
+    .icon {
+      width: 60px;
+      height: 60px;
+      margin: 0 auto 20px;
+      border-radius: 50%;
+      background: rgba(189, 22, 255, 0.15);
+      border: 1px solid rgba(189, 22, 255, 0.3);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 26px;
+    }
+    h1 {
+      font-size: 22px;
+      margin: 0 0 12px;
+      font-weight: 800;
+      letter-spacing: -0.5px;
+    }
+    p {
+      color: #b6acbd;
+      font-size: 14px;
+      line-height: 1.6;
+      margin: 0 0 28px;
+    }
+    .actions {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    a {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      background: linear-gradient(110deg,#a900ed,#df35ff);
+      color: #fff;
+      text-decoration: none;
+      padding: 13px 24px;
+      border-radius: 10px;
+      font-weight: 700;
+      font-size: 13px;
+      transition: transform 0.2s ease, opacity 0.2s ease;
+    }
+    a:hover {
+      opacity: 0.95;
+      transform: translateY(-1px);
+    }
+    a.secondary {
+      background: transparent;
+      border: 1px solid #392747;
+      color: #d8cde3;
+    }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <div class="icon">📦</div>
+    <h1>Download Currently Unavailable</h1>
+    <p>${
+      reason ||
+      "No active APK download link is currently available. Our team is publishing an update. Please check back shortly or visit our support page."
+    }</p>
+    <div class="actions">
+      <a href="/">← Return to Homepage</a>
+      <a href="/support" class="secondary">Contact Support</a>
+    </div>
+  </div>
+</body>
+</html>`;
+}
+
 export async function GET(request: Request) {
   try {
-    const url = process.env.NEXT_PUBLIC_SUPABASE_URL;
-    const key = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY;
-
-    if (!url || !key) {
-      return new NextResponse(
-        "Download service unavailable: Supabase configuration missing",
+    const supabase = getSupabase();
+    if (!supabase) {
+      return new Response(
+        renderUnavailableHtml("Download service is currently unavailable. Supabase configuration is missing."),
         {
-          status: 500,
-          headers: { "Content-Type": "text/plain; charset=utf-8" },
+          status: 503,
+          headers: { "Content-Type": "text/html; charset=utf-8" },
         }
       );
     }
 
-    const supabase = createClient(url, key, {
-      auth: { persistSession: false, autoRefreshToken: false },
-    });
-
     // 1. Retrieve the latest active APK release
     const { data: release, error: releaseError } = await supabase
       .from("releases")
-      .select("file_path, version")
+      .select("*")
       .eq("is_active", true)
       .order("created_at", { ascending: false })
       .limit(1)
@@ -33,162 +138,104 @@ export async function GET(request: Request) {
 
     if (releaseError) {
       console.error("Database query error:", releaseError.message);
-      return new NextResponse(`Database error: ${releaseError.message}`, {
-        status: 500,
-        headers: { "Content-Type": "text/plain; charset=utf-8" },
-      });
-    }
-
-    if (!release?.file_path) {
-      return new NextResponse("No active APK release found", {
-        status: 404,
-        headers: { "Content-Type": "text/plain; charset=utf-8" },
-      });
-    }
-
-    // 2. Resolve the public URL from the apk-releases storage bucket
-    const { data: storageData } = supabase.storage
-      .from("apk-releases")
-      .getPublicUrl(release.file_path);
-
-    if (!storageData?.publicUrl) {
-      return new NextResponse("Failed to resolve APK storage URL", {
-        status: 500,
-        headers: { "Content-Type": "text/plain; charset=utf-8" },
-      });
-    }
-
-    // 3. Fetch the actual APK file from Supabase storage (preserving Range header if present)
-    const range = request.headers.get("range");
-    const fetchHeaders: HeadersInit = {};
-    if (range) {
-      fetchHeaders["Range"] = range;
-    }
-
-    const apkResponse = await fetch(storageData.publicUrl, {
-      headers: fetchHeaders,
-      cache: "no-store",
-    });
-
-    if (!apkResponse.ok || !apkResponse.body) {
-      console.error("Storage fetch failed:", apkResponse.status, apkResponse.statusText);
-      const isNotFound = apkResponse.status === 404;
-      return new NextResponse(
-        isNotFound ? "APK file not found in storage" : "Failed to fetch APK from storage",
+      return new Response(
+        renderUnavailableHtml(`Database error: ${releaseError.message}`),
         {
-          status: isNotFound ? 404 : 502,
-          headers: { "Content-Type": "text/plain; charset=utf-8" },
+          status: 500,
+          headers: { "Content-Type": "text/html; charset=utf-8" },
         }
       );
     }
 
-    // 4. Increment download count only for successful full-file responses (HTTP 200)
-    if (apkResponse.status === 200) {
-      after(async () => {
-        for (let attempt = 1; attempt <= 3; attempt++) {
-          try {
-            const { error: countError } = await supabase.rpc("record_apk_download");
-            if (!countError) {
-              break;
-            }
-            console.warn(`Download counter attempt ${attempt} warning:`, countError.message);
-          } catch (rpcErr) {
-            console.warn(`Download counter attempt ${attempt} exception:`, rpcErr);
-          }
-          if (attempt < 3) {
-            await new Promise((r) => setTimeout(r, 1000));
-          }
+    // Resolve external download URL from download_url or file_path
+    const downloadUrl = (release?.download_url || release?.file_path || "").trim();
+
+    if (!release || !downloadUrl || !isValidExternalDownloadUrl(downloadUrl)) {
+      return new Response(
+        renderUnavailableHtml("No active APK download link is currently configured. Please check back shortly or visit our support page."),
+        {
+          status: 404,
+          headers: { "Content-Type": "text/html; charset=utf-8" },
         }
+      );
+    }
+
+    // 2. Count download click asynchronously before user redirect
+    after(async () => {
+      for (let attempt = 1; attempt <= 3; attempt++) {
+        try {
+          const { error: countError } = await supabase.rpc("record_apk_download");
+          if (!countError) break;
+          console.warn(`Download counter attempt ${attempt} warning:`, countError.message);
+        } catch (rpcErr) {
+          console.warn(`Download counter attempt ${attempt} exception:`, rpcErr);
+        }
+        if (attempt < 3) {
+          await new Promise((r) => setTimeout(r, 600));
+        }
+      }
+    });
+
+    // 3. Support JSON query if requested via ?format=json
+    const { searchParams } = new URL(request.url);
+    if (searchParams.get("format") === "json") {
+      return NextResponse.json({
+        version: release.version,
+        version_name: release.version_name || null,
+        download_url: downloadUrl,
       });
     }
 
-    // 5. Prepare download response headers
-    const headers = new Headers();
-    headers.set("Content-Type", "application/vnd.android.package-archive");
-    headers.set("Content-Disposition", 'attachment; filename="Activepad.apk"');
-    headers.set("Cache-Control", "no-store, no-cache, must-revalidate");
-    headers.set("Accept-Ranges", "bytes");
-
-    const contentLength = apkResponse.headers.get("content-length");
-    if (contentLength) {
-      headers.set("Content-Length", contentLength);
-    }
-
-    if (apkResponse.status === 206) {
-      const contentRange = apkResponse.headers.get("content-range");
-      if (contentRange) {
-        headers.set("Content-Range", contentRange);
-      }
-    }
-
-    // 6. Stream the APK to the visitor
-    return new Response(apkResponse.body, {
-      status: apkResponse.status,
-      headers,
+    // 4. Redirect directly to the exact active external download URL
+    return NextResponse.redirect(downloadUrl, {
+      status: 307,
+      headers: {
+        "Cache-Control": "no-store, no-cache, must-revalidate, proxy-revalidate",
+        Pragma: "no-cache",
+        Expires: "0",
+      },
     });
   } catch (err: unknown) {
     const message = err instanceof Error ? err.message : "Internal server error";
     console.error("Unhandled download API error:", err);
-    return new NextResponse(`Download error: ${message}`, {
+    return new Response(renderUnavailableHtml(`Download error: ${message}`), {
       status: 500,
-      headers: { "Content-Type": "text/plain; charset=utf-8" },
+      headers: { "Content-Type": "text/html; charset=utf-8" },
     });
   }
 }
 
 export async function HEAD(request: Request) {
   try {
-    const url = process.env.NEXT_PUBLIC_SUPABASE_URL;
-    const key = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY;
-
-    if (!url || !key) {
-      return new NextResponse(null, { status: 500 });
+    const supabase = getSupabase();
+    if (!supabase) {
+      return new NextResponse(null, { status: 503 });
     }
-
-    const supabase = createClient(url, key, {
-      auth: { persistSession: false, autoRefreshToken: false },
-    });
 
     const { data: release, error: releaseError } = await supabase
       .from("releases")
-      .select("file_path")
+      .select("*")
       .eq("is_active", true)
       .order("created_at", { ascending: false })
       .limit(1)
       .maybeSingle();
 
-    if (releaseError) return new NextResponse(null, { status: 500 });
-    if (!release?.file_path) return new NextResponse(null, { status: 404 });
+    if (releaseError || !release) {
+      return new NextResponse(null, { status: 404 });
+    }
 
-    const { data: storageData } = supabase.storage
-      .from("apk-releases")
-      .getPublicUrl(release.file_path);
+    const downloadUrl = (release.download_url || release.file_path || "").trim();
+    if (!downloadUrl || !isValidExternalDownloadUrl(downloadUrl)) {
+      return new NextResponse(null, { status: 404 });
+    }
 
-    if (!storageData?.publicUrl) return new NextResponse(null, { status: 500 });
-
-    const storageRes = await fetch(storageData.publicUrl, {
-      method: "HEAD",
-      cache: "no-store",
+    // Return redirect headers without body
+    return NextResponse.redirect(downloadUrl, {
+      status: 307,
+      headers: {
+        "Cache-Control": "no-store, no-cache, must-revalidate",
+      },
     });
-
-    if (!storageRes.ok) {
-      return new NextResponse(null, {
-        status: storageRes.status === 404 ? 404 : 502,
-      });
-    }
-
-    const headers = new Headers();
-    headers.set("Content-Type", "application/vnd.android.package-archive");
-    headers.set("Content-Disposition", 'attachment; filename="Activepad.apk"');
-    headers.set("Cache-Control", "no-store, no-cache, must-revalidate");
-    headers.set("Accept-Ranges", "bytes");
-
-    const contentLength = storageRes.headers.get("content-length");
-    if (contentLength) {
-      headers.set("Content-Length", contentLength);
-    }
-
-    return new NextResponse(null, { status: 200, headers });
   } catch {
     return new NextResponse(null, { status: 500 });
   }
