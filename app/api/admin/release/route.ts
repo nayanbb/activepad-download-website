@@ -1,94 +1,67 @@
 import { NextResponse } from "next/server";
 import { revalidatePath } from "next/cache";
-import { createClient } from "@supabase/supabase-js";
 import {
-  isValidExternalDownloadUrl,
-  validateExternalDownloadUrl,
-} from "@/lib/url-validator";
+  classifyDbFailure,
+  formatErrorDetails,
+  verifyAdminRequest,
+  type AdminAuthResult,
+  type TransportErrorTracker,
+} from "@/lib/supabase-admin-auth";
+import { validateExternalDownloadUrl } from "@/lib/url-validator";
 
+export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
-function getSupabase(token?: string) {
-  const url = process.env.NEXT_PUBLIC_SUPABASE_URL;
-  const key = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY;
-  if (!url || !key) return null;
-  return createClient(url, key, {
-    auth: { persistSession: false, autoRefreshToken: false },
-    global: token
-      ? {
-          headers: {
-            Authorization: `Bearer ${token}`,
-          },
-        }
-      : undefined,
-  });
+function toAuthErrorResponse(auth: Extract<AdminAuthResult, { error: string }>) {
+  return NextResponse.json(
+    {
+      error: auth.error,
+      ...(auth.expired ? { expired: true } : {}),
+      ...(auth.transportError ? { transportError: true } : {}),
+      ...(auth.cause ? { cause: auth.cause } : {}),
+    },
+    { status: auth.status }
+  );
 }
 
-async function verifyAdmin(request: Request) {
-  const authHeader = request.headers.get("authorization");
-  if (!authHeader?.startsWith("Bearer ")) {
-    return { error: "Missing authentication bearer token", status: 401 };
-  }
-
-  const token = authHeader.substring(7).trim();
-  if (!token) {
-    return { error: "Empty token", status: 401 };
-  }
-
-  const supabase = getSupabase(token);
-  if (!supabase) {
-    return { error: "Supabase configuration missing", status: 500 };
-  }
-
-  const {
-    data: { user },
-    error,
-  } = await supabase.auth.getUser(token);
-
-  if (error || !user) {
-    return {
-      error: `Unauthorized: ${error?.message || "Invalid or expired session"}`,
-      status: 401,
-    };
-  }
-
-  return { user, supabase };
-}
-
-// GET /api/admin/release - List all releases for admin
+// GET /api/admin/release - List all APK releases for verified admin
 export async function GET(request: Request) {
   try {
-    const auth = await verifyAdmin(request);
+    const tracker: TransportErrorTracker = {};
+    const auth = await verifyAdminRequest(request, tracker);
     if ("error" in auth) {
-      return NextResponse.json({ error: auth.error }, { status: auth.status });
+      return toAuthErrorResponse(auth);
     }
 
-    const { supabase } = auth;
-    const { data: releases, error } = await supabase
+    const { data: releases, error } = await auth.supabase
       .from("releases")
       .select("*")
       .order("created_at", { ascending: false });
 
     if (error) {
+      const failure = classifyDbFailure(error, tracker, "releases");
       return NextResponse.json(
-        { error: `Database error: ${error.message}` },
-        { status: 500 }
+        { error: failure.message, ...(failure.cause ? { cause: failure.cause } : {}) },
+        { status: failure.status }
       );
     }
 
     return NextResponse.json({ releases: releases || [] });
   } catch (err: unknown) {
-    const message = err instanceof Error ? err.message : "Server error";
-    return NextResponse.json({ error: message }, { status: 500 });
+    return NextResponse.json(
+      { error: formatErrorDetails(err) || "Failed to load APK releases" },
+      { status: 500 }
+    );
   }
 }
 
-// POST /api/admin/release - Create or update a release
+// POST /api/admin/release - Create or update a universal external APK release
 export async function POST(request: Request) {
   try {
-    const auth = await verifyAdmin(request);
+    const tracker: TransportErrorTracker = {};
+    const auth = await verifyAdminRequest(request, tracker);
     if ("error" in auth) {
-      return NextResponse.json({ error: auth.error }, { status: auth.status });
+      return toAuthErrorResponse(auth);
     }
 
     const { supabase } = auth;
@@ -103,14 +76,14 @@ export async function POST(request: Request) {
 
     if (!versionNumber) {
       return NextResponse.json(
-        { error: "Version number is required (e.g. 1.0.1)." },
+        { error: "Please enter a version number (e.g. 1.0.2)." },
         { status: 400 }
       );
     }
 
     if (!downloadUrl) {
       return NextResponse.json(
-        { error: "External download URL is required." },
+        { error: "Please enter an external download URL." },
         { status: 400 }
       );
     }
@@ -121,78 +94,18 @@ export async function POST(request: Request) {
         {
           error:
             validation.error ||
-            "Invalid download link. Please enter a valid HTTPS URL (e.g. MediaFire, Google Drive, Dropbox, or direct HTTPS link).",
+            "Invalid download URL. Please enter a valid HTTPS URL (e.g. MediaFire, Google Drive, Dropbox, or direct HTTPS link).",
         },
         { status: 400 }
       );
     }
 
-    // Try saving with new columns first; if not present yet, fall back gracefully
     const nowIso = new Date().toISOString();
 
     if (id) {
-      // --- UPDATE EXISTING RELEASE ---
       let updateResult = await supabase
         .from("releases")
         .update({
-          version: versionNumber,
-          version_name: versionName || null,
-          download_url: downloadUrl,
-          file_path: downloadUrl, // keep file_path in sync for legacy compatibility
-          release_notes: releaseNotes || null,
-          is_active: shouldActivate,
-          updated_at: nowIso,
-        })
-        .eq("id", id)
-        .select()
-        .single();
-
-      // If column does not exist (code 42703), retry with baseline columns
-      if (updateResult.error && updateResult.error.code === "42703") {
-        updateResult = await supabase
-          .from("releases")
-          .update({
-            version: versionNumber,
-            file_path: downloadUrl,
-            release_notes: releaseNotes || null,
-            is_active: shouldActivate,
-          })
-          .eq("id", id)
-          .select()
-          .single();
-      }
-
-      if (updateResult.error) {
-        return NextResponse.json(
-          { error: `Failed to update release: ${updateResult.error.message}` },
-          { status: 500 }
-        );
-      }
-
-      // If activated, safely deactivate all other releases
-      if (shouldActivate) {
-        await supabase
-          .from("releases")
-          .update({ is_active: false })
-          .neq("id", id)
-          .eq("is_active", true);
-      }
-
-      // Revalidate homepage and download caches
-      revalidatePath("/");
-      revalidatePath("/api/download");
-
-      return NextResponse.json({
-        success: true,
-        message: "Release updated successfully.",
-        release: updateResult.data,
-      });
-    } else {
-      // --- CREATE NEW RELEASE ---
-      // Insert new release first (so previous release remains active if insert fails)
-      let insertResult = await supabase
-        .from("releases")
-        .insert({
           version: versionNumber,
           version_name: versionName || null,
           download_url: downloadUrl,
@@ -201,11 +114,106 @@ export async function POST(request: Request) {
           is_active: shouldActivate,
           updated_at: nowIso,
         })
+        .eq("id", id)
         .select()
         .single();
 
-      // Fallback if migration columns do not exist yet
-      if (insertResult.error && insertResult.error.code === "42703") {
+      if (
+        updateResult.error &&
+        (updateResult.error.code === "42703" || updateResult.error.code === "PGRST204")
+      ) {
+        updateResult = await supabase
+          .from("releases")
+          .update({
+            version: versionNumber,
+            download_url: downloadUrl,
+            file_path: downloadUrl,
+            release_notes: releaseNotes || null,
+            is_active: shouldActivate,
+          })
+          .eq("id", id)
+          .select()
+          .single();
+
+        if (
+          updateResult.error &&
+          (updateResult.error.code === "42703" || updateResult.error.code === "PGRST204")
+        ) {
+          updateResult = await supabase
+            .from("releases")
+            .update({
+              version: versionNumber,
+              file_path: downloadUrl,
+              release_notes: releaseNotes || null,
+              is_active: shouldActivate,
+            })
+            .eq("id", id)
+            .select()
+            .single();
+        }
+      }
+
+      if (updateResult.error) {
+        const failure = classifyDbFailure(updateResult.error, tracker, "releases");
+        return NextResponse.json({ error: failure.message }, { status: failure.status });
+      }
+
+      if (shouldActivate) {
+        await supabase
+          .from("releases")
+          .update({ is_active: false })
+          .neq("id", id)
+          .eq("is_active", true);
+      }
+
+      revalidatePath("/");
+      revalidatePath("/api/download");
+
+      return NextResponse.json({
+        success: true,
+        message: `✓ Release ${versionNumber} updated successfully${
+          shouldActivate
+            ? " and activated! All download buttons now use this URL."
+            : "."
+        }`,
+        release: updateResult.data,
+      });
+    }
+
+    let insertResult = await supabase
+      .from("releases")
+      .insert({
+        version: versionNumber,
+        version_name: versionName || null,
+        download_url: downloadUrl,
+        file_path: downloadUrl,
+        release_notes: releaseNotes || null,
+        is_active: shouldActivate,
+        updated_at: nowIso,
+      })
+      .select()
+      .single();
+
+    if (
+      insertResult.error &&
+      (insertResult.error.code === "42703" || insertResult.error.code === "PGRST204")
+    ) {
+      insertResult = await supabase
+        .from("releases")
+        .insert({
+          version: versionNumber,
+          download_url: downloadUrl,
+          file_path: downloadUrl,
+          release_notes: releaseNotes || null,
+          is_active: shouldActivate,
+        })
+        .select()
+        .single();
+
+      if (
+        insertResult.error &&
+        (insertResult.error.code === "42703" || insertResult.error.code === "PGRST204")
+      ) {
         insertResult = await supabase
           .from("releases")
           .insert({
@@ -217,49 +225,53 @@ export async function POST(request: Request) {
           .select()
           .single();
       }
-
-      if (insertResult.error) {
-        return NextResponse.json(
-          {
-            error: `Failed to create release: ${insertResult.error.message}. Previous active release remains safe.`,
-          },
-          { status: 500 }
-        );
-      }
-
-      const newRelease = insertResult.data;
-
-      // Deactivate older releases only now that new release is safely inserted and active
-      if (shouldActivate && newRelease?.id) {
-        await supabase
-          .from("releases")
-          .update({ is_active: false })
-          .neq("id", newRelease.id)
-          .eq("is_active", true);
-      }
-
-      // Revalidate homepage and download caches
-      revalidatePath("/");
-      revalidatePath("/api/download");
-
-      return NextResponse.json({
-        success: true,
-        message: "New release created and saved successfully.",
-        release: newRelease,
-      });
     }
+
+    if (insertResult.error) {
+      const failure = classifyDbFailure(insertResult.error, tracker, "releases");
+      return NextResponse.json(
+        {
+          error: `${failure.message} (Previous active release remains safe.)`,
+        },
+        { status: failure.status }
+      );
+    }
+
+    const newRelease = insertResult.data;
+
+    if (shouldActivate && newRelease?.id) {
+      await supabase
+        .from("releases")
+        .update({ is_active: false })
+        .neq("id", newRelease.id)
+        .eq("is_active", true);
+    }
+
+    revalidatePath("/");
+    revalidatePath("/api/download");
+
+    return NextResponse.json({
+      success: true,
+      message: shouldActivate
+        ? `✓ Release ${versionNumber} saved and activated! All website download buttons now point to this URL.`
+        : `✓ Release ${versionNumber} saved (inactive). You can activate it when ready.`,
+      release: newRelease,
+    });
   } catch (err: unknown) {
-    const message = err instanceof Error ? err.message : "Server error";
-    return NextResponse.json({ error: message }, { status: 500 });
+    return NextResponse.json(
+      { error: formatErrorDetails(err) || "Failed to save release" },
+      { status: 500 }
+    );
   }
 }
 
-// PATCH /api/admin/release - Toggle release activation
+// PATCH /api/admin/release - Activate or deactivate an APK release
 export async function PATCH(request: Request) {
   try {
-    const auth = await verifyAdmin(request);
+    const tracker: TransportErrorTracker = {};
+    const auth = await verifyAdminRequest(request, tracker);
     if ("error" in auth) {
-      return NextResponse.json({ error: auth.error }, { status: auth.status });
+      return toAuthErrorResponse(auth);
     }
 
     const { supabase } = auth;
@@ -272,47 +284,59 @@ export async function PATCH(request: Request) {
     }
 
     if (makeActive) {
-      // Activate this release
-      const { error: activateError } = await supabase
+      let activateResult = await supabase
         .from("releases")
         .update({ is_active: true, updated_at: new Date().toISOString() })
         .eq("id", id);
 
-      if (activateError) {
-        // Fallback without updated_at if column not yet added
-        const { error: retryError } = await supabase
+      if (
+        activateResult.error &&
+        (activateResult.error.code === "42703" ||
+          activateResult.error.code === "PGRST204")
+      ) {
+        activateResult = await supabase
           .from("releases")
           .update({ is_active: true })
           .eq("id", id);
-        if (retryError) {
-          return NextResponse.json(
-            { error: `Activation failed: ${retryError.message}` },
-            { status: 500 }
-          );
-        }
       }
 
-      // Deactivate all other releases
+      if (activateResult.error) {
+        const failure = classifyDbFailure(activateResult.error, tracker, "releases");
+        return NextResponse.json({ error: failure.message }, { status: failure.status });
+      }
+
       await supabase
         .from("releases")
         .update({ is_active: false })
         .neq("id", id)
         .eq("is_active", true);
     } else {
-      // Deactivating
-      await supabase
+      const { error } = await supabase
         .from("releases")
         .update({ is_active: false })
         .eq("id", id);
+
+      if (error) {
+        const failure = classifyDbFailure(error, tracker, "releases");
+        return NextResponse.json({ error: failure.message }, { status: failure.status });
+      }
     }
 
     revalidatePath("/");
     revalidatePath("/api/download");
 
-    return NextResponse.json({ success: true, id, is_active: makeActive });
+    return NextResponse.json({
+      success: true,
+      id,
+      is_active: makeActive,
+      message: makeActive
+        ? "✓ Release activated! Website download buttons are now pointing to this URL."
+        : "Release deactivated.",
+    });
   } catch (err: unknown) {
-    const message = err instanceof Error ? err.message : "Server error";
-    return NextResponse.json({ error: message }, { status: 500 });
+    return NextResponse.json(
+      { error: formatErrorDetails(err) || "Failed to update release" },
+      { status: 500 }
+    );
   }
 }
-

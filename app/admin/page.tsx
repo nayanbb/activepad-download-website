@@ -1,12 +1,23 @@
 "use client";
 
 import Link from "next/link";
-import { useState, useEffect } from "react";
-import { supabase } from "@/lib/supabase";
+import { useCallback, useEffect, useState } from "react";
+import {
+  ADMIN_UNAUTHORIZED_EVENT,
+  adminFetch,
+  clearAdminCsrfToken,
+  extractDetailedError,
+  safeParseApiResponse,
+  setAdminCsrfToken,
+} from "@/lib/admin-client-api";
 import {
   validateExternalDownloadUrl,
   isValidExternalDownloadUrl,
 } from "@/lib/url-validator";
+import DialogueManagementPanel from "@/components/admin/DialogueManagementPanel";
+import VisitorStatsPanel from "@/components/admin/VisitorStatsPanel";
+import AppUpdateManagementSection from "@/components/admin/AppUpdateManagementSection";
+import ForceUpdateManagementSection from "@/components/admin/ForceUpdateManagementSection";
 
 type ReleaseRecord = {
   id: string;
@@ -21,9 +32,10 @@ type ReleaseRecord = {
 };
 
 export default function Admin() {
-  const [email, setEmail] = useState("");
+  const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
   const [user, setUser] = useState<string | null>(null);
+  const [sessionChecked, setSessionChecked] = useState(false);
 
   // --- Universal External APK Download Management State ---
   const [releases, setReleases] = useState<ReleaseRecord[]>([]);
@@ -41,98 +53,150 @@ export default function Admin() {
   const [saveError, setSaveError] = useState("");
   const [isSaving, setIsSaving] = useState(false);
 
-  // Restore authenticated session on page load
-  useEffect(() => {
-    if (!supabase) return;
-
-    supabase.auth.getSession().then(({ data }) => {
-      if (data?.session?.user) {
-        setUser(data.session.user.email || "Admin");
-        fetchReleases();
-      }
-    });
-
-    const {
-      data: { subscription },
-    } = supabase.auth.onAuthStateChange((_event, session) => {
-      setUser(session?.user?.email || null);
-      if (session?.user) {
-        fetchReleases();
-      }
-    });
-
-    return () => {
-      subscription.unsubscribe();
-    };
-  }, []);
-
-  async function fetchReleases() {
-    if (!supabase) {
-      setFetchError("Supabase environment variables are missing.");
-      return;
-    }
-
+  const fetchReleases = useCallback(async () => {
     setLoadingReleases(true);
     setFetchError("");
     try {
-      const { data, error } = await supabase
-        .from("releases")
-        .select("*")
-        .order("created_at", { ascending: false });
-
-      if (error) {
-        let errorMsg = `Supabase error [${error.code}]: ${error.message}`;
-        if (error.details) errorMsg += ` - ${error.details}`;
-        if (error.hint) errorMsg += ` (${error.hint})`;
-        console.error("Failed to load releases:", errorMsg);
-        setFetchError(errorMsg);
-      } else if (data) {
-        setReleases(data as ReleaseRecord[]);
+      const res = await adminFetch("/api/admin/release");
+      const parsed = await safeParseApiResponse<{ releases?: ReleaseRecord[] }>(
+        res,
+        "Failed to load releases."
+      );
+      if (!parsed.ok || !parsed.data) {
+        setFetchError(parsed.errorMessage || "Failed to load releases.");
+        return;
       }
+      setReleases((parsed.data.releases || []) as ReleaseRecord[]);
     } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : String(err);
-      console.error("Exception loading releases:", err);
-      setFetchError(`Network error loading releases: ${msg}`);
+      setFetchError(
+        extractDetailedError(err, "Network error loading releases.")
+      );
     } finally {
       setLoadingReleases(false);
     }
-  }
+  }, []);
+
+  // Verify HTTP-only server session cookie on mount & subscribe to automatic expiry notifications
+  useEffect(() => {
+    let active = true;
+
+    async function checkSession() {
+      try {
+        const res = await fetch("/api/admin/session", {
+          method: "GET",
+          credentials: "include",
+          cache: "no-store",
+        });
+        const data = (await res.json()) as {
+          authenticated?: boolean;
+          configReady?: boolean;
+          configError?: string;
+          username?: string;
+          csrfToken?: string;
+          expired?: boolean;
+        };
+
+        if (!active) return;
+
+        if (data?.configReady === false && data?.configError) {
+          setSaveError(data.configError);
+        }
+
+        if (data?.authenticated && data?.username) {
+          setAdminCsrfToken(data.csrfToken || "");
+          setUser(data.username);
+          void fetchReleases();
+        } else {
+          clearAdminCsrfToken();
+          setUser(null);
+          if (data?.expired) {
+            setSaveError("Your previous admin session expired. Please sign in again.");
+          }
+        }
+      } catch (err: unknown) {
+        if (active) {
+          setSaveError(
+            extractDetailedError(err, "Could not verify admin session status.")
+          );
+        }
+      } finally {
+        if (active) setSessionChecked(true);
+      }
+    }
+
+    void checkSession();
+
+    const onUnauthorized = (event: Event) => {
+      const custom = event as CustomEvent<string>;
+      clearAdminCsrfToken();
+      setUser(null);
+      setReleases([]);
+      setEditingId(null);
+      setSaveStatus("");
+      setSaveError(
+        custom.detail || "Your admin session expired. Please sign in again."
+      );
+    };
+
+    window.addEventListener(ADMIN_UNAUTHORIZED_EVENT, onUnauthorized);
+    return () => {
+      active = false;
+      window.removeEventListener(ADMIN_UNAUTHORIZED_EVENT, onUnauthorized);
+    };
+  }, [fetchReleases]);
 
   async function login(e: React.FormEvent) {
     e.preventDefault();
-    if (!supabase) {
-      setSaveError("Add Supabase environment variables first.");
-      return;
-    }
     setSaveError("");
     setSaveStatus("Signing in…");
 
-    const { data, error } = await supabase.auth.signInWithPassword({
-      email,
-      password,
-    });
+    try {
+      const res = await fetch("/api/admin/login", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        credentials: "include",
+        cache: "no-store",
+        body: JSON.stringify({ username: username.trim(), password }),
+      });
 
-    if (error) {
+      const parsed = await safeParseApiResponse<{
+        authenticated?: boolean;
+        username?: string;
+        csrfToken?: string;
+      }>(res, "Failed to sign in.");
+
+      if (!parsed.ok || !parsed.data?.authenticated || !parsed.data?.username) {
+        setSaveStatus("");
+        setSaveError(parsed.errorMessage || "Invalid admin username or password.");
+        return;
+      }
+
+      setAdminCsrfToken(parsed.data.csrfToken || "");
+      setPassword("");
       setSaveStatus("");
-      setSaveError(error.message);
-      return;
-    }
-
-    setSaveStatus("");
-    if (data.user) {
-      setUser(data.user.email || "Admin");
+      setUser(parsed.data.username);
       await fetchReleases();
+    } catch (err: unknown) {
+      setSaveStatus("");
+      setSaveError(extractDetailedError(err, "Network error while signing in."));
     }
   }
 
   async function logout() {
-    await supabase?.auth.signOut();
-    setUser(null);
-    setSaveStatus("");
-    setSaveError("");
-    setFetchError("");
-    setEditingId(null);
-    setReleases([]);
+    try {
+      await adminFetch("/api/admin/logout", { method: "POST" });
+    } catch {
+      // Clear local client state even if network hiccups during logout
+    } finally {
+      clearAdminCsrfToken();
+      setUser(null);
+      setPassword("");
+      setSaveStatus("");
+      setSaveError("");
+      setFetchError("");
+      setEditingId(null);
+      setReleases([]);
+    }
   }
 
   // Populate form for editing an existing release
@@ -161,22 +225,11 @@ export default function Admin() {
     setSaveError("");
   }
 
-  // Handle Save / Update Universal External Release
+  // Handle Save / Update Universal External Release via protected server route
   async function handleSaveRelease(e: React.FormEvent) {
     e.preventDefault();
     setSaveStatus("");
     setSaveError("");
-
-    if (!supabase) {
-      setSaveError("Supabase client is not configured.");
-      return;
-    }
-
-    const { data: authData } = await supabase.auth.getUser();
-    if (!authData?.user) {
-      setSaveError("Session expired or unauthorized. Please sign in again.");
-      return;
-    }
 
     const trimmedUrl = externalDownloadUrl.trim();
     const trimmedVersion = versionNumber.trim();
@@ -202,201 +255,46 @@ export default function Admin() {
     }
 
     setIsSaving(true);
-    setSaveStatus("Saving release to Supabase…");
+    setSaveStatus("Saving release securely…");
 
     try {
-      const nowIso = new Date().toISOString();
+      const res = await adminFetch("/api/admin/release", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          id: editingId,
+          version: trimmedVersion,
+          version_name: trimmedName || null,
+          download_url: trimmedUrl,
+          release_notes: releaseNotes.trim() || null,
+          is_active: isReleaseActive,
+        }),
+      });
 
-      if (editingId) {
-        // --- 1. UPDATE EXISTING RELEASE ---
-        // Attempt update with all columns first
-        let updateResult = await supabase
-          .from("releases")
-          .update({
-            version: trimmedVersion,
-            version_name: trimmedName || null,
-            download_url: trimmedUrl,
-            file_path: trimmedUrl, // keep file_path synchronized for full compatibility
-            release_notes: releaseNotes.trim() || null,
-            is_active: isReleaseActive,
-            updated_at: nowIso,
-          })
-          .eq("id", editingId)
-          .select()
-          .single();
+      const parsed = await safeParseApiResponse<{ message?: string }>(
+        res,
+        "Failed to save release."
+      );
 
-        // If optional columns do not exist yet (code 42703 / PGRST204), fallback smoothly
-        if (
-          updateResult.error &&
-          (updateResult.error.code === "42703" ||
-            updateResult.error.code === "PGRST204")
-        ) {
-          // Retry with download_url + baseline columns
-          updateResult = await supabase
-            .from("releases")
-            .update({
-              version: trimmedVersion,
-              download_url: trimmedUrl,
-              file_path: trimmedUrl,
-              release_notes: releaseNotes.trim() || null,
-              is_active: isReleaseActive,
-            })
-            .eq("id", editingId)
-            .select()
-            .single();
+      if (!parsed.ok) {
+        setSaveError(parsed.errorMessage || "Failed to save release.");
+        setSaveStatus("");
+        return;
+      }
 
-          // If download_url was also not in schema cache, fallback to file_path
-          if (
-            updateResult.error &&
-            (updateResult.error.code === "42703" ||
-              updateResult.error.code === "PGRST204")
-          ) {
-            updateResult = await supabase
-              .from("releases")
-              .update({
-                version: trimmedVersion,
-                file_path: trimmedUrl,
-                release_notes: releaseNotes.trim() || null,
-                is_active: isReleaseActive,
-              })
-              .eq("id", editingId)
-              .select()
-              .single();
-          }
-        }
+      const successMessage =
+        parsed.data?.message ||
+        (editingId
+          ? `✓ Release ${trimmedVersion} updated successfully.`
+          : `✓ Release ${trimmedVersion} saved successfully.`);
 
-        if (updateResult.error) {
-          const err = updateResult.error;
-          let msg = `Database error [${err.code}]: ${err.message}`;
-          if (err.code === "42501") {
-            msg +=
-              ". RLS policy prevented update. Run the SQL migration in supabase/universal_download_migration.sql in your Supabase dashboard.";
-          }
-          if (err.hint) msg += ` (Hint: ${err.hint})`;
-          setSaveError(msg);
-          setSaveStatus("");
-          return;
-        }
-
-        // If this release was set active, safely deactivate other releases
-        if (isReleaseActive) {
-          await supabase
-            .from("releases")
-            .update({ is_active: false })
-            .neq("id", editingId)
-            .eq("is_active", true);
-        }
-
-        setSaveStatus(
-          `✓ Release ${trimmedVersion} updated successfully${
-            isReleaseActive
-              ? " and activated! All download buttons now use this URL."
-              : "."
-          }`
-        );
-      } else {
-        // --- 2. CREATE NEW RELEASE ---
-        // Attempt insert with all columns first
-        let insertResult = await supabase
-          .from("releases")
-          .insert({
-            version: trimmedVersion,
-            version_name: trimmedName || null,
-            download_url: trimmedUrl,
-            file_path: trimmedUrl,
-            release_notes: releaseNotes.trim() || null,
-            is_active: isReleaseActive,
-            updated_at: nowIso,
-          })
-          .select()
-          .single();
-
-        // Fallback if optional columns do not exist yet (code 42703 / PGRST204)
-        if (
-          insertResult.error &&
-          (insertResult.error.code === "42703" ||
-            insertResult.error.code === "PGRST204")
-        ) {
-          // Retry with download_url + baseline columns
-          insertResult = await supabase
-            .from("releases")
-            .insert({
-              version: trimmedVersion,
-              download_url: trimmedUrl,
-              file_path: trimmedUrl,
-              release_notes: releaseNotes.trim() || null,
-              is_active: isReleaseActive,
-            })
-            .select()
-            .single();
-
-          // If download_url was also not in schema cache, fallback to file_path
-          if (
-            insertResult.error &&
-            (insertResult.error.code === "42703" ||
-              insertResult.error.code === "PGRST204")
-          ) {
-            insertResult = await supabase
-              .from("releases")
-              .insert({
-                version: trimmedVersion,
-                file_path: trimmedUrl,
-                release_notes: releaseNotes.trim() || null,
-                is_active: isReleaseActive,
-              })
-              .select()
-              .single();
-          }
-        }
-
-        if (insertResult.error) {
-          const err = insertResult.error;
-          let msg = `Database error [${err.code}]: ${err.message}`;
-          if (err.code === "42501") {
-            msg +=
-              ". RLS policy prevented creation. Run the SQL migration in supabase/universal_download_migration.sql in your Supabase dashboard.";
-          }
-          if (err.hint) msg += ` (Hint: ${err.hint})`;
-          setSaveError(msg);
-          setSaveStatus("");
-          return;
-        }
-
-        // Deactivate all older releases only now that new release has been safely inserted
-        if (isReleaseActive && insertResult.data?.id) {
-          await supabase
-            .from("releases")
-            .update({ is_active: false })
-            .neq("id", insertResult.data.id)
-            .eq("is_active", true);
-        }
-
-        setSaveStatus(
-          isReleaseActive
-            ? `✓ Release ${trimmedVersion} saved and activated! All website download buttons now point to this URL.`
-            : `✓ Release ${trimmedVersion} saved (inactive). You can activate it when ready.`
-        );
-
-        // Reset form for next entry
+      if (!editingId) {
         resetForm();
       }
-
-      // Revalidate website cache in background
-      try {
-        await fetch("/api/revalidate", { method: "POST" });
-      } catch {
-        // Non-blocking
-      }
-
-      // Refresh list
+      setSaveStatus(successMessage);
       await fetchReleases();
     } catch (err: unknown) {
-      let msg = "An unexpected error occurred while saving.";
-      if (err instanceof Error) {
-        msg = err.message;
-        if (err.cause) msg += ` (Cause: ${String(err.cause)})`;
-      }
-      setSaveError(msg);
+      setSaveError(extractDetailedError(err, "Unexpected error saving release."));
       setSaveStatus("");
     } finally {
       setIsSaving(false);
@@ -405,57 +303,35 @@ export default function Admin() {
 
   // Quick activate button in table
   async function handleQuickActivate(id: string) {
-    if (!supabase) return;
-
-    const { data: authData } = await supabase.auth.getUser();
-    if (!authData?.user) {
-      setSaveError("Session expired or unauthorized. Please sign in again.");
-      return;
-    }
-
     setIsSaving(true);
     setSaveError("");
     setSaveStatus("Activating release…");
 
     try {
-      // 1. Activate selected release first (so previous release remains active if this fails)
-      const { error: activateError } = await supabase
-        .from("releases")
-        .update({ is_active: true })
-        .eq("id", id);
+      const res = await adminFetch("/api/admin/release", {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ id, is_active: true }),
+      });
 
-      if (activateError) {
-        let msg = `Activation error [${activateError.code}]: ${activateError.message}`;
-        if (activateError.code === "42501") {
-          msg +=
-            ". RLS policy prevented update. Run the SQL migration in supabase/universal_download_migration.sql in your Supabase dashboard.";
-        }
-        setSaveError(msg);
+      const parsed = await safeParseApiResponse<{ message?: string }>(
+        res,
+        "Activation failed."
+      );
+
+      if (!parsed.ok) {
+        setSaveError(parsed.errorMessage || "Activation failed.");
         setSaveStatus("");
         return;
       }
 
-      // 2. Deactivate other releases now that target release is active
-      await supabase
-        .from("releases")
-        .update({ is_active: false })
-        .neq("id", id)
-        .eq("is_active", true);
-
-      // 3. Revalidate cache
-      try {
-        await fetch("/api/revalidate", { method: "POST" });
-      } catch {
-        // Non-blocking
-      }
-
       setSaveStatus(
-        "✓ Release activated! Website download buttons are now pointing to this URL."
+        parsed.data?.message ||
+          "✓ Release activated! Website download buttons are now pointing to this URL."
       );
       await fetchReleases();
     } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : String(err);
-      setSaveError(`Activation failed: ${msg}`);
+      setSaveError(extractDetailedError(err, "Activation failed."));
       setSaveStatus("");
     } finally {
       setIsSaving(false);
@@ -479,16 +355,24 @@ export default function Admin() {
       </div>
       <h1 style={{ fontSize: 42, marginBottom: 24 }}>Admin Panel</h1>
 
-      {!user ? (
+      {!sessionChecked ? (
+        <div className="panel">
+          <p className="muted" style={{ margin: 0 }}>
+            Checking admin session…
+          </p>
+        </div>
+      ) : !user ? (
         <form className="panel" onSubmit={login}>
           <h2>Admin sign in</h2>
           <label>
-            Email
+            Username
             <input
               className="field"
-              type="email"
-              value={email}
-              onChange={(e) => setEmail(e.target.value)}
+              type="text"
+              autoComplete="username"
+              placeholder="Enter admin username"
+              value={username}
+              onChange={(e) => setUsername(e.target.value)}
               required
             />
           </label>
@@ -497,6 +381,8 @@ export default function Admin() {
             <input
               className="field"
               type="password"
+              autoComplete="current-password"
+              placeholder="Enter admin password"
               value={password}
               onChange={(e) => setPassword(e.target.value)}
               required
@@ -541,6 +427,14 @@ export default function Admin() {
                 Sign out
               </button>
             </div>
+
+            <nav className="admin-nav-pills" aria-label="Admin sections">
+              <a href="#admin-apk-releases">APK Releases</a>
+              <a href="#admin-update-apk">Update APK Settings</a>
+              <a href="#admin-dialogue-packs">Dialogue Packs</a>
+              <a href="#admin-dialogue-descriptions">Description Editor</a>
+              <a href="#admin-visitor-stats">Visitor Statistics</a>
+            </nav>
           </div>
 
           {/* Active Release Status Card */}
@@ -630,7 +524,11 @@ export default function Admin() {
           )}
 
           {/* SECTION: Universal External APK Download Management */}
-          <section className="panel" style={{ marginBottom: 24 }}>
+          <section
+            id="admin-apk-releases"
+            className="panel"
+            style={{ marginBottom: 24 }}
+          >
             <div
               style={{
                 display: "flex",
@@ -1080,6 +978,14 @@ export default function Admin() {
               )}
             </div>
           </section>
+
+          <ForceUpdateManagementSection />
+
+          <AppUpdateManagementSection />
+
+          <DialogueManagementPanel />
+
+          <VisitorStatsPanel />
         </>
       )}
 

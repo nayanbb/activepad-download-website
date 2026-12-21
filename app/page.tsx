@@ -13,9 +13,16 @@ import {
   Radio,
   Disc3,
   Waves,
+  RefreshCw,
 } from "lucide-react";
-import { supabase } from "@/lib/supabase";
+import { createPublicServerSupabase } from "@/lib/supabase-public-server";
 import { isValidExternalDownloadUrl } from "@/lib/url-validator";
+import { getPublicAppUpdateSettings } from "@/lib/app-update-config";
+import AdsterraBanner from "@/components/ads/AdsterraBanner";
+import AdsterraNativeBanner from "@/components/ads/AdsterraNativeBanner";
+import DialoguePacksSection from "@/components/DialoguePacksSection";
+import ScreenshotGallery from "@/components/ScreenshotGallery";
+import type { DialoguePack } from "@/lib/dialogue-packs";
 
 export const dynamic = "force-dynamic";
 export const revalidate = 0;
@@ -34,40 +41,85 @@ type Release = {
 
 // Get latest active APK release
 async function getLatestRelease(): Promise<Release | null> {
-  if (!supabase) return null;
+  try {
+    const supabase = createPublicServerSupabase();
+    if (!supabase) return null;
 
-  const { data, error } = await supabase
-    .from("releases")
-    .select("*")
-    .eq("is_active", true)
-    .order("created_at", { ascending: false })
-    .limit(1)
-    .maybeSingle();
+    const { data, error } = await supabase
+      .from("releases")
+      .select("*")
+      .eq("is_active", true)
+      .order("created_at", { ascending: false })
+      .limit(1)
+      .maybeSingle();
 
-  if (error) {
-    console.error("Supabase release error:", error.message);
+    if (error) {
+      console.error("Supabase release error:", error.message);
+      return null;
+    }
+
+    return data as Release | null;
+  } catch (err) {
+    console.warn("getLatestRelease fallback exception:", err);
     return null;
   }
-
-  return data as Release | null;
 }
 
 // Get actual download count from Supabase
 async function getTotalDownloads(): Promise<number> {
-  if (!supabase) return 0;
+  try {
+    const supabase = createPublicServerSupabase();
+    if (!supabase) return 0;
 
-  const { data, error } = await supabase
-    .from("download_stats")
-    .select("total_downloads")
-    .eq("id", 1)
-    .single();
+    const { data, error } = await supabase
+      .from("download_stats")
+      .select("total_downloads")
+      .eq("id", 1)
+      .single();
 
-  if (error) {
-    console.error("Download count error:", error.message);
+    if (error) {
+      console.error("Download count error:", error.message);
+      return 0;
+    }
+
+    return Number(data.total_downloads);
+  } catch (err) {
+    console.warn("getTotalDownloads fallback exception:", err);
     return 0;
   }
+}
 
-  return Number(data.total_downloads);
+// Get all published, non-archived dialogue sound packs (including older versions)
+async function getPublishedDialoguePacks(): Promise<{
+  packs: DialoguePack[];
+  error: string | null;
+}> {
+  try {
+    const supabase = createPublicServerSupabase();
+    if (!supabase) return { packs: [], error: null };
+
+    const { data, error } = await supabase
+      .from("dialogue_packs")
+      .select("*")
+      .eq("is_published", true)
+      .eq("is_archived", false)
+      .order("release_date", { ascending: false })
+      .order("created_at", { ascending: false });
+
+    if (error) {
+      // Gracefully show empty state before SQL migration is run
+      if (error.code === "42P01" || error.code === "PGRST205") {
+        return { packs: [], error: null };
+      }
+      console.error("Supabase dialogue packs error:", error.message);
+      return { packs: [], error: error.message };
+    }
+
+    return { packs: (data || []) as DialoguePack[], error: null };
+  } catch (err) {
+    console.warn("getPublishedDialoguePacks fallback exception:", err);
+    return { packs: [], error: null };
+  }
 }
 
 function TelegramIcon() {
@@ -85,16 +137,28 @@ function TelegramIcon() {
 }
 
 export default async function Home() {
-  // Load release and download count together
-  const [release, totalDownloads] = await Promise.all([
+  // Load release, download count, dialogue packs, and update settings together
+  const [release, totalDownloads, dialogueResult, updateSettings] = await Promise.all([
     getLatestRelease(),
     getTotalDownloads(),
+    getPublishedDialoguePacks(),
+    getPublicAppUpdateSettings(),
   ]);
 
   // Check if latest active release has a valid external download link
   const rawUrl = (release?.download_url || release?.file_path || "").trim();
   const hasActiveDownloadLink = Boolean(release && isValidExternalDownloadUrl(rawUrl));
-  const downloadUrl = hasActiveDownloadLink && supabase ? "/api/download" : null;
+  // Download APK button always routes through /api/download to preserve download tracking and counter
+  const downloadUrl = "/api/download";
+
+  // Check if admin has enabled the separate Update APK button
+  const isUpdateEnabled = Boolean(updateSettings.update_enabled ?? updateSettings.is_enabled);
+  const updateTargetUrl = (updateSettings.update_download_url || updateSettings.update_url || "").trim();
+  const hasValidUpdateUrl = isValidExternalDownloadUrl(updateTargetUrl);
+  const updateDownloadUrl =
+    isUpdateEnabled && hasValidUpdateUrl
+      ? "/api/update-download"
+      : null;
 
   return (
     <main className="music-site">
@@ -117,16 +181,18 @@ export default async function Home() {
 
           <nav className="music-nav">
             <Link href="#features">Features</Link>
+            <Link href="#screenshots">Screenshots</Link>
             <Link href="#updates">Downloads</Link>
+            <Link href="#dialogues">Dialogues</Link>
             <Link href="#genres">Music</Link>
             <Link href="#social">Community</Link>
             <Link href="/support">Support</Link>
           </nav>
 
           <a
-            href={downloadUrl || "#updates"}
-            target={downloadUrl ? "_blank" : undefined}
-            rel={downloadUrl ? "noopener noreferrer" : undefined}
+            href={downloadUrl}
+            target="_blank"
+            rel="noopener noreferrer"
             className="header-download"
           >
             <Download size={17} /> Get the app
@@ -159,20 +225,26 @@ export default async function Home() {
             </p>
 
             <div className="hero-actions">
-              {downloadUrl ? (
+              <a
+                href={downloadUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="primary-download"
+              >
+                <Download size={20} /> Download APK
+                <ArrowUpRight size={18} />
+              </a>
+
+              {updateDownloadUrl && (
                 <a
-                  href={downloadUrl}
+                  href={updateDownloadUrl}
                   target="_blank"
                   rel="noopener noreferrer"
-                  className="primary-download"
+                  className="update-download-btn"
                 >
-                  <Download size={20} /> Download APK
-                  <ArrowUpRight size={18} />
+                  <RefreshCw size={18} /> {updateSettings.button_text || "Update APK"}
+                  <ArrowUpRight size={17} />
                 </a>
-              ) : (
-                <Link href="#updates" className="primary-download">
-                  <Download size={20} /> Download coming soon
-                </Link>
               )}
 
               <Link href="#features" className="secondary-action">
@@ -237,6 +309,17 @@ export default async function Home() {
         </div>
       </section>
 
+      <div className="music-container ad-band ad-band--top">
+        <AdsterraBanner
+          slotId="home-banner-468x60"
+          adKey="46046e9abeb67a33bd0ea5b79ac14d25"
+          scriptSrc="https://bellnewyork.org/22/46046e9abeb67a33bd0ea5b79ac14d25"
+          width={468}
+          height={60}
+          mediaQuery="(min-width: 560px)"
+        />
+      </div>
+
       <section className="music-section" id="features">
         <div className="music-container">
           <div className="section-heading">
@@ -289,6 +372,9 @@ export default async function Home() {
         </div>
       </section>
 
+      {/* ACTIVEPAD MAX APK SCREENSHOTS GALLERY */}
+      <ScreenshotGallery />
+
       <section className="updates-section" id="updates">
         <div className="music-container download-panel">
           <div className="download-copy">
@@ -305,7 +391,7 @@ export default async function Home() {
               and start creating your rhythm.
             </p>
 
-            {downloadUrl ? (
+            <div className="download-buttons-group">
               <a
                 href={downloadUrl}
                 target="_blank"
@@ -314,11 +400,18 @@ export default async function Home() {
               >
                 <Download size={20} /> Download APK
               </a>
-            ) : (
-              <span className="coming-soon">
-                FIRST RELEASE COMING SOON
-              </span>
-            )}
+
+              {updateDownloadUrl && (
+                <a
+                  href={updateDownloadUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="update-download-btn"
+                >
+                  <RefreshCw size={18} /> {updateSettings.button_text || "Update APK"}
+                </a>
+              )}
+            </div>
 
             <small>
               Only install APK files from this official website.
@@ -375,7 +468,22 @@ export default async function Home() {
             )}
           </div>
         </div>
+
+        <div className="music-container ad-band ad-band--download">
+          <AdsterraBanner
+            slotId="home-banner-300x250"
+            adKey="94efcf56792c88362f482bfe020aed6d"
+            scriptSrc="https://bellnewyork.org/22/94efcf56792c88362f482bfe020aed6d"
+            width={300}
+            height={250}
+          />
+        </div>
       </section>
+
+      <DialoguePacksSection
+        packs={dialogueResult.packs}
+        loadError={dialogueResult.error}
+      />
 
       <section className="music-section" id="genres">
         <div className="music-container">
@@ -416,6 +524,10 @@ export default async function Home() {
           </div>
         </div>
       </section>
+
+      <div className="music-container ad-band ad-band--content">
+        <AdsterraNativeBanner />
+      </div>
 
       <section className="community-section" id="social">
         <div className="music-container">
@@ -503,6 +615,7 @@ export default async function Home() {
             <div className="footer-links">
               <Link href="#features">Features</Link>
               <Link href="#updates">Downloads</Link>
+              <Link href="#dialogues">Dialogues</Link>
               <Link href="#social">Community</Link>
               <Link href="/support">Support</Link>
               <Link href="/privacy">Privacy</Link>
@@ -521,6 +634,16 @@ export default async function Home() {
           </div>
         </div>
       </footer>
+
+      <AdsterraBanner
+        slotId="home-rail-160x600"
+        adKey="900d4b3ed38bac502edd0845cd86d914"
+        scriptSrc="https://bellnewyork.org/22/900d4b3ed38bac502edd0845cd86d914"
+        width={160}
+        height={600}
+        mediaQuery="(min-width: 1560px) and (min-height: 760px)"
+        variant="rail"
+      />
     </main>
   );
 }

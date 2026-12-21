@@ -14,6 +14,7 @@ import {
   Instagram,
 } from "lucide-react";
 import { supabase } from "@/lib/supabase";
+import AdsterraBanner from "@/components/ads/AdsterraBanner";
 
 export default function Support() {
   const [name, setName] = useState("");
@@ -229,6 +230,15 @@ export default function Support() {
               </p>
             </div>
           </div>
+
+          <AdsterraBanner
+            slotId="support-sidebar-160x300"
+            adKey="71311aa66ef28c888b6b285227ee92e6"
+            scriptSrc="https://bellnewyork.org/22/71311aa66ef28c888b6b285227ee92e6"
+            width={160}
+            height={300}
+            variant="sidebar"
+          />
         </aside>
       </section>
 
