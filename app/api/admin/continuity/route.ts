@@ -27,7 +27,9 @@ export async function POST(request: Request) {
     const store = makeControlStore();
     if(body.action==="preview") {
       const config = await store.readPublic();
-      return json({result:await transport().sync(config.active,{configuredActive:config.active,preview:true})});
+      const source=body.source??config.active;
+      if(source!=="original"&&source!=="alternative") return json({error:"Invalid preview direction."},400);
+      return json({result:await transport().sync(source,{configuredActive:source,preview:true})});
     }
     if(!writesEnabled()) return json({error:"Writes disabled in this deployment."},403);
     const {config,digest} = await store.readAdmin();
