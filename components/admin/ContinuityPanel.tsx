@@ -35,6 +35,7 @@ function UsageCard({slot,usage,record,onChange}:{slot:Slot;usage?:Usage;record?:
  useEffect(()=>{
   if(!record)return;
   try{
+   const local=JSON.parse(localStorage.getItem(key)||"null");if(local?.shared===false&&Date.parse(local.asOf)>Date.parse(record.created_at))return;
    if(record.kind==="usage_cleared"){localStorage.removeItem(key);setManual(null);setCached("");setUncached("");setReset("");return;}
    if(record.kind==="usage_snapshot"&&isNumber(record.cached_gb)&&isNumber(record.uncached_gb)&&record.reset_date){
     const value={cached:record.cached_gb,uncached:record.uncached_gb,reset:record.reset_date,asOf:record.created_at,shared:true};
@@ -116,7 +117,7 @@ export default function ContinuityPanel(){
  const [previewSource,setPreviewSource]=useState<Slot|null>(null);
  const [url,setUrl]=useState(""),[version,setVersion]=useState(""),[name,setName]=useState(""),[confirmed,setConfirmed]=useState(false);
  const refresh=useCallback(async()=>{
-  setLoading(true);setMessage("");void refreshRecords();
+  setLoading(true);setMessage("");setData(d=>({...d,result:undefined}));void refreshRecords();
   try{
    const [r,u]=await Promise.allSettled([adminFetch("/api/admin/continuity").then(v=>safeParseApiResponse<Data>(v,"Continuity unavailable")),adminFetch("/api/admin/continuity/usage").then(v=>safeParseApiResponse<{usage:Record<Slot,Usage>}>(v,"Billing unavailable"))]);
    if(r.status==="fulfilled"&&r.value.ok&&r.value.data){const d=r.value.data;setData(prev=>({...prev,...d}));setLast(new Date().toISOString());const c=d.config;if(c){setUrl(c.downloadUrl);setVersion(c.releaseVersion);setName(c.releaseName);}}
@@ -130,14 +131,18 @@ export default function ContinuityPanel(){
   try{
    const r=await safeParseApiResponse<Data>(await adminFetch("/api/admin/continuity",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)}),"Action failed");
    if(!r.ok||!r.data)throw Error(r.errorMessage);
-   setData(d=>({...d,...r.data}));setConfirmed(false);await refresh();setMessage(body.action==="preview"?"Read-only preview completed. No records changed.":"Action completed.");
-  }catch(e){setMessage(e instanceof Error?e.message:"Action failed");}finally{setBusy(false);}
+   setConfirmed(false);
+   if(body.action==="sync"||body.action==="release")await refresh();
+   setData(d=>({...d,...r.data}));
+   const outcome=r.data.result;
+   setMessage(body.action==="preview"?"Preview complete. No records changed.":body.action==="readiness"?"Switch checks completed. Routing unchanged.":body.action==="sync"?"Accounts copied "+fmt(outcome?.applied)+" · Receipts copied "+fmt(outcome?.receipts)+" · Failed or unconfirmed "+fmt(outcome?.failed)+(outcome?.audit===false?" · History could not be saved.":""):"Action completed.");
+  }catch(e){setData(d=>({...d,result:undefined}));setMessage(e instanceof Error?e.message:"Action failed");}finally{setBusy(false);}
  }
  const c=data.config,s=data.summary,locked=!data.writesEnabled;
  const originalCounts=data.overview?.original?.counts,alternativeCounts=data.overview?.alternative?.counts;
  const unlinked=originalCounts?.paidUnlinked==null||alternativeCounts?.paidUnlinked==null?null:originalCounts.paidUnlinked+alternativeCounts.paidUnlinked;
  const openPending=originalCounts?.openPending==null||alternativeCounts?.openPending==null?null:originalCounts.openPending+alternativeCounts.openPending;
- const cards=[["Matching accounts","matching"],["Missing accounts","missing"],["Missing receipts","receiptsMissing"],["Standby has newer records","destinationAhead"],["Independent accounts","independent"],["Conflicts","conflicts"]];
+ const cards=[["Matching accounts","matching"],["Missing accounts","missing"],["Missing receipts","receiptsMissing"],["Destination newer","destinationAhead"],["Independent accounts","independent"],["Conflicts","conflicts"]];
  const pending=Number(s?.recentPending??0)+Number(s?.targetRecentPending??0);
  const direction=previewSource??c?.active??"original";
  const result=data.result;
@@ -145,7 +150,7 @@ export default function ContinuityPanel(){
   <div className={styles.header}>
    <div className={styles.headerTop}><div className={styles.titleWrap}><div className={styles.headerIcon}><Database size={24}/></div><div><h2>Database control center</h2><p>Activepad Max · Continuity & health</p></div></div><button className={styles.refresh} onClick={()=>void refresh()} disabled={loading||busy}><RefreshCw size={16} className={loading?styles.spin:""}/>{loading?"Refreshing…":"Refresh"}</button></div>
    <div className={styles.routing}><div><span className={styles.kicker}>CONFIGURED ROUTE</span><div className={styles.activeTitle}><span className={styles.dot+" "+(c?styles.greenDot:styles.greyDot)}/>{c?DB[c.active].title:"Unknown"}</div><span className={styles.darkMuted}>{c?DB[c.active].ref:"Routing unavailable"}</span></div><div className={styles.routeMeta}><span className={styles.routeBadge}>{c?.mode==="normal"?"Normal routing":c?.mode==="maintenance"?"Maintenance mode":"Unknown mode"}</span><span>Revision {c?.epoch??"—"}</span><span>Checked {dt(last)}</span></div></div>
-   <div className={styles.routeNote}><Info size={16}/><span>Configuration is not a measurement of installed clients. The owner-tested frozen APK is intended for Alternative; live routing of the final binary has not been independently verified. Maintenance only restricts route-aware clients; older APKs may still create orders.</span></div>
+   <div className={styles.routeNote}><Info size={16}/><span>The uploaded v1.1.2 APK contains Alternative endpoints. Original endpoints were absent from the Android code strings. This route does not confirm which server each phone uses.</span></div>
   </div>
   <div className={styles.body}>
    {data.error&&<div className={styles.notice} role="status"><AlertTriangle size={18}/>{data.error}</div>}
@@ -178,21 +183,22 @@ export default function ContinuityPanel(){
     <div><Clock3 size={18}/><span>Unexpired pending orders (both)</span><b>{fmt(openPending)}</b></div>
     <div><AlertTriangle size={18}/><span>Paid without subscription (both)</span><b className={unlinked!==null&&unlinked>0?styles.warningText:""}>{fmt(unlinked)}</b></div>
     <div><AlertTriangle size={18}/><span>Payment creation freeze & settlement gates</span><b>Not verified</b></div>
-    <div><AlertTriangle size={18}/><span>Reverse sync & revocation reconciliation</span><b>Not enabled</b></div>
-    <div><AlertTriangle size={18}/><span>Frozen APK remote-switch verification</span><b>Not independently verified</b></div>
+    <div><AlertTriangle size={18}/><span>Deleted accounts and revocations</span><b>Manual review</b></div>
+    <div><AlertTriangle size={18}/><span>Frozen APK remote-switch verification</span><b>Original endpoint unconfirmed</b></div>
    </div>
-   <div className={styles.notice}><Info size={18}/><span>Switching and membership writes are blocked deliberately. {locked?"Configuration write access is not configured. ":""}{pending>0?pending+" recent pending payment(s) require reconciliation. ":""}{Number(s?.destinationAhead??0)>0?"The other backend has newer membership evidence. ":""}{unlinked===null?"Paid-unlinked status is unknown. ":unlinked>0?unlinked+" verified paid receipt(s) lack a subscription. ":""}The frozen APK cannot be assumed to support remote switching.</span></div>
+   <div className={styles.notice}><Info size={18}/><span>Switching requires verified payment controls and client support. {pending>0?pending+" recent pending payment(s) require reconciliation. ":""}{Number(s?.destinationAhead??0)>0?"The other backend has newer membership evidence. ":""}{unlinked===null?"Paid-unlinked status is unknown. ":unlinked>0?unlinked+" verified paid receipt(s) lack a subscription. ":""}The frozen APK cannot be assumed to support remote switching.</span></div>
    <div className={styles.releaseForm}>
-    <label>Preview synchronization direction<select value={direction} onChange={e=>{setPreviewSource(e.target.value as Slot);setData(d=>({...d,result:undefined}));setMessage("");}} disabled={busy||loading}><option value="original">Original → Alternative</option><option value="alternative">Alternative → Original</option></select></label>
+    <label>Membership sync direction<select value={direction} onChange={e=>{setPreviewSource(e.target.value as Slot);setData(d=>({...d,result:undefined}));setMessage("");}} disabled={busy||loading}><option value="original">Original → Alternative</option><option value="alternative">Alternative → Original</option></select></label>
    <div className={styles.actions}>
     <button className={styles.primary} disabled={busy||loading||!s} onClick={()=>void action({action:"preview",source:direction})}><ShieldCheck size={17}/> Preview membership sync</button>
-    <button className={styles.secondary} disabled title="Requires verified bidirectional reconciliation"><LockKeyhole size={15}/> Synchronize now</button>
-    <button className={styles.secondary} disabled title="Requires verified order gates and signed release"><ArrowRightLeft size={16}/> Switch database</button>
+    <button className={styles.secondary} disabled={busy||loading} onClick={()=>void action({action:"readiness"})}><ArrowRightLeft size={16}/> Check switch readiness</button>
    </div>
    </div>
-   <p className={styles.micro}>Preview is read-only. Payment webhooks and existing app behavior are not changed.</p>
+   <p className={styles.micro}>Preview before copying. Each plan expires in two minutes and covers up to five eligible accounts. A copy preserves the existing expiry and never charges a customer.</p>
    {message&&<p role="status" className={styles.notice}>{message}</p>}
-   {result&&result.preview===true&&<div className={styles.releaseForm} role="status"><div className={styles.cardHeading}><h4>{result.source==="original"?"Original → Alternative":"Alternative → Original"}</h4><span className={styles.pill+" "+styles.greenPill}>Read-only preview</span></div><div className={styles.statGrid}><Stat label="Would synchronize" value={result.planned}/><Stat label="Already matching" value={result.matching}/><Stat label="Newer at destination" value={result.destinationAhead} alert/><Stat label="Conflicts" value={result.conflicts} alert/><Stat label="Missing receipts" value={result.receiptsMissing} alert/><Stat label="Records actually changed" value={result.applied}/></div><p className={styles.micro}>Preview only; never overwrites newer renewals or starts a database switch.</p><details className={styles.manual}><summary>Technical details</summary><pre className={styles.result}>{JSON.stringify(result,null,2)}</pre></details></div>}
+   {result?.readiness===true&&<div className={styles.releaseForm} role="status"><h4>Switch blocked</h4><div className={styles.statGrid}><Stat label="Receipts missing on Alternative" value={result.missingForward}/><Stat label="Receipts missing on Original" value={result.missingReverse}/><Stat label="Original open orders" value={result.originalPending}/><Stat label="Alternative open orders" value={result.alternativePending}/></div><p>Keep the current route until both payment services can pause new orders while settling existing orders and the installed APK can reach both projects.</p></div>}
+   {result&&result.preview===true&&<div className={styles.releaseForm} role="status"><div className={styles.cardHeading}><h4>{result.source==="original"?"Original → Alternative":"Alternative → Original"}</h4><span className={styles.pill+" "+styles.greenPill}>Read-only preview</span></div><div className={styles.statGrid}><Stat label="Proposed accounts" value={result.planned}/><Stat label="Already matching" value={result.matching}/><Stat label="Newer at destination" value={result.destinationAhead} alert/><Stat label="Conflicts" value={result.conflicts} alert/><Stat label="Missing receipts" value={result.receiptsMissing} alert/><Stat label="Records actually changed" value={result.applied}/></div><p className={styles.micro}>{result.allowed===false?"Original is read-only. Reverse copies require an approved receiver.":result.blocked?"Resolve pending payments, unlinked receipts or conflicts before copying.":Number(result.review)>0?fmt(result.review)+" account(s) require manual review.":"Newer destination renewals stay unchanged."}</p>
+   {typeof result.token==="string"&&Number(result.eligible)>0&&result.source===direction&&<button className={styles.primary} disabled={busy||loading} onClick={()=>{if(window.confirm("Copy "+fmt(result.eligible)+" verified premium account(s) from "+DB[direction].title+" to "+(direction==="original"?"Alternative":"Original")+"? This writes memberships and receipts."))void action({action:"sync",source:direction,token:result.token,confirm:"APPLY REVIEWED PLAN"})}}>Synchronize now · {fmt(result.eligible)} eligible</button>}<details className={styles.manual}><summary>Technical details</summary><pre className={styles.result}>{JSON.stringify({...result,token:undefined},null,2)}</pre></details></div>}
    <div className={styles.sectionTitle}><ArrowDownToLine size={20}/><h3>Emergency APK download</h3><span className={styles.pill+" "+(c?.publishDownload?styles.greenPill:styles.neutralPill)}>{c?.publishDownload?"Published":"Not published"}</span></div>
    <p className={styles.sectionSub}>Independent external download for a verified, correctly signed upgrade. The existing public download is unchanged.</p>
    {locked&&<div className={styles.notice}><LockKeyhole size={18}/><span>Publication disabled: the server has no configuration write token. Keep the existing public APK link until the owner explicitly approves publication of the exact tested APK.</span></div>}

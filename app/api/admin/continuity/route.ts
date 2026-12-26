@@ -1,14 +1,13 @@
 import { verifyAdminSessionRequest } from "@/lib/admin-session";
 import { makeControlStore, validateRelease } from "@/lib/continuity/control.mjs";
-import { inspectContinuity, makeContinuity, makeTransport } from "@/lib/continuity/sync.mjs";
+import { inspectContinuity } from "@/lib/continuity/sync.mjs";
+import {reconcile} from "@/lib/continuity/reconcile.mjs";
 import { readAllOverview } from "@/lib/continuity/overview.mjs";
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
 export const maxDuration = 60;
 const json = (data: unknown, status=200) => Response.json(data,{status,headers:{"Cache-Control":"no-store"}});
 const writesEnabled = () => process.env.ACTIVEPAD_CONTINUITY_WRITES_ENABLED === "true" && Boolean(process.env.ACTIVEPAD_CONFIG_WRITE_TOKEN);
-const transport = () => makeContinuity({original:makeTransport("original"),alternative:makeTransport("alternative")});
-
 export async function GET(request: Request) {
   const auth = verifyAdminSessionRequest(request);
   if (!auth.ok) return json({error:auth.error,expired:auth.expired},auth.status);
@@ -28,13 +27,18 @@ export async function POST(request: Request) {
   if (!auth.ok) return json({error:auth.error,expired:auth.expired},auth.status);
   try {
     const body = await request.json();
-    const store = makeControlStore();
-    if(body.action==="preview") {
-      const config = await store.readPublic();
-      const source=body.source??config.active;
-      if(source!=="original"&&source!=="alternative") return json({error:"Invalid preview direction."},400);
-      return json({result:await transport().sync(source,{configuredActive:source,preview:true})});
+    if(body.action==="preview"||body.action==="sync"){
+      if(!["original","alternative"].includes(body.source))return json({error:"Choose a source."},400);
+      const apply=body.action==="sync";
+      if(apply&&(body.confirm!=="APPLY REVIEWED PLAN"||typeof body.token!=="string"||!body.token))return json({error:"Preview and confirm the plan first."},400);
+      try{return json({result:await reconcile(body.source,apply?body.token:null)})}
+      catch{return json({error:"Comparison unavailable or plan changed. Refresh both databases and preview again."},409)}
     }
+    if(body.action==="readiness"){
+      const [status,overview]=await Promise.all([inspectContinuity("original"),readAllOverview()]);
+      return json({result:{readiness:true,compared:Boolean(status.summary),missingForward:status.directions?.original?.receiptsMissing,missingReverse:status.directions?.alternative?.receiptsMissing,originalPending:overview.original.counts?.openPending,alternativePending:overview.alternative.counts?.openPending,switchPerformed:false}});
+    }
+    const store = makeControlStore();
     if(!writesEnabled()) return json({error:"Writes disabled in this deployment."},403);
     const {config,digest} = await store.readAdmin();
     if(body.action==="initialize"){
