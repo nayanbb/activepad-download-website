@@ -29,6 +29,7 @@ export default function ContinuityPanel(){
   <h2 style={{marginTop:0}}>Database management</h2>
   <p>Original: yaqyhurlylhkmeslgvvk<br/>Alternative: imlaihqihovqlrlrxott</p>
   <p>Routing: <strong>{c?.active??"Not configured"}</strong> · {c?.mode??"Unavailable"} · revision {c?.epoch??"—"}</p>
+  {c&&!data.writesEnabled&&<p role="status">Read-only configuration. No production changes can be made here.</p>}
   {data.error&&<p role="status" style={{color:"#b45309"}}>{data.error}</p>}
   {s&&<div style={{display:"grid",gridTemplateColumns:"repeat(auto-fit,minmax(150px,1fr))",gap:12,marginBottom:16}}>
     {cards.map(([label,key])=><div key={key} style={{border:"1px solid #cbd5e1",borderRadius:8,padding:12}}><small>{label}</small><div style={{fontSize:24,fontWeight:700}}>{s[key]??"—"}</div></div>)}

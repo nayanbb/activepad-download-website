@@ -5,18 +5,19 @@ export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
 export const maxDuration = 60;
 const json = (data: unknown, status=200) => Response.json(data,{status,headers:{"Cache-Control":"no-store"}});
-const writesEnabled = () => process.env.ACTIVEPAD_CONTINUITY_WRITES_ENABLED === "true";
+const writesEnabled = () => process.env.ACTIVEPAD_CONTINUITY_WRITES_ENABLED === "true" && Boolean(process.env.ACTIVEPAD_CONFIG_WRITE_TOKEN);
 const transport = () => makeContinuity({original:makeTransport("original"),alternative:makeTransport("alternative")});
 
 export async function GET(request: Request) {
   const auth = verifyAdminSessionRequest(request);
   if (!auth.ok) return json({error:auth.error,expired:auth.expired},auth.status);
   try {
-    const {config} = await makeControlStore().readAdmin();
+    const store = makeControlStore();
+    const config = writesEnabled() ? (await store.readAdmin()).config : await store.readPublic();
     let summary = null;
     if(config) { try { summary = await transport().status(config.active); } catch { /* endpoints may be offline */ } }
     return json({config,summary,writesEnabled:writesEnabled(),switchAvailable:false,
-      error:config&&!summary?"Continuity comparison unavailable. Check both service keys and export RPCs.":null});
+      error:config&&!summary?"Routing is available. Membership comparison requires both approved exporter endpoints and server credentials.":null});
   } catch {return json({config:null,summary:null,writesEnabled:false,switchAvailable:false,error:"Independent configuration store is not configured or unavailable."});}
 }
 export async function POST(request: Request) {
@@ -25,11 +26,12 @@ export async function POST(request: Request) {
   try {
     const body = await request.json();
     const store = makeControlStore();
-    const {config,digest} = await store.readAdmin();
-    if(body.action==="preview" && config) {
+    if(body.action==="preview") {
+      const config = await store.readPublic();
       return json({result:await transport().sync(config.active,{configuredActive:config.active,preview:true})});
     }
     if(!writesEnabled()) return json({error:"Writes disabled in this deployment."},403);
+    const {config,digest} = await store.readAdmin();
     if(body.action==="initialize"){
       if(config) return json({error:"Routing already initialized."},409);
       if(body.confirm!=="INITIALIZE ALTERNATIVE")return json({error:"Explicit initialization confirmation required."},400);
