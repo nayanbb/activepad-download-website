@@ -11,7 +11,9 @@ type Direction=Record<string,number|string>;
 type Data={health?:Record<Slot,Health>|null;overview?:Record<Slot,Overview>|null;config?:Config|null;summary?:Direction|null;directions?:Record<Slot,Direction>|null;summarySource?:Slot;result?:Record<string,unknown>;error?:string|null;writesEnabled?:boolean;switchAvailable?:boolean};
 type Metric={used:number;limit:number;remaining:number;percent:number};
 type Usage={state:string;organization:string;plan:string;scope:string;limits:Record<string,number>;periodStart?:string;periodEnd?:string;asOf?:string;metrics?:Record<"cached"|"uncached",Metric>;daily?:{date:string;cached:number|null;uncached:number|null}[]};
-type Manual={cached:number;uncached:number;reset:string;asOf:string};
+type Manual={cached:number;uncached:number;reset:string;asOf:string;shared?:boolean};
+type AdminRecord={id:string;created_at:string;kind:"usage_snapshot"|"usage_cleared"|"sync_copy";slot:Slot;cached_gb:number|null;uncached_gb:number|null;reset_date:string|null;accounts:number|null;receipts:number|null};
+type Records={state:"available"|"unavailable";latest:Record<Slot,AdminRecord|null>|null;history:AdminRecord[]};
 const slots:Slot[]=["original","alternative"];
 const DB:Record<Slot,{title:string;ref:string;org:string}>={original:{title:"Original",ref:"yaqyhurlylhkmeslgvvk",org:"qlcxkybjzdjdvhoxcfjq"},alternative:{title:"Alternative",ref:"imlaihqihovqlrlrxott",org:"sfnptrexshxtjvhiivpx"}};
 const fmt=(n:unknown)=>typeof n==="number"&&Number.isFinite(n)?n.toLocaleString("en-IN",{maximumFractionDigits:2}):"—";
@@ -26,35 +28,68 @@ function Meter({label,metric}:{label:string;metric?:Metric}){
   <span className={styles.micro}>{metric?percent!>=100?"Quota reached or exceeded":fmt(metric.remaining)+" GB remaining":"Billing usage not connected"}</span>
  </div>;
 }
-function UsageCard({slot,usage}:{slot:Slot;usage?:Usage}){
- const [manual,setManual]=useState<Manual|null>(null),[cached,setCached]=useState(""),[uncached,setUncached]=useState(""),[reset,setReset]=useState(""),[msg,setMsg]=useState("");
+function UsageCard({slot,usage,record,onChange}:{slot:Slot;usage?:Usage;record?:AdminRecord|null;onChange:()=>void}){
+ const [manual,setManual]=useState<Manual|null>(null),[cached,setCached]=useState(""),[uncached,setUncached]=useState(""),[reset,setReset]=useState(""),[msg,setMsg]=useState(""),[saving,setSaving]=useState(false);
  const key="activepad-egress-snapshot-v1:"+DB[slot].org;
  useEffect(()=>{try{const x=JSON.parse(localStorage.getItem(key)||"null");if(x&&isNumber(x.cached)&&isNumber(x.uncached)&&Number.isFinite(Date.parse(x.reset))&&Number.isFinite(Date.parse(x.asOf))){setManual(x);setCached(String(x.cached));setUncached(String(x.uncached));setReset(x.reset);}}catch{/* browser storage unavailable */}},[key]);
+ useEffect(()=>{
+  if(!record)return;
+  try{
+   if(record.kind==="usage_cleared"){localStorage.removeItem(key);setManual(null);setCached("");setUncached("");setReset("");return;}
+   if(record.kind==="usage_snapshot"&&isNumber(record.cached_gb)&&isNumber(record.uncached_gb)&&record.reset_date){
+    const value={cached:record.cached_gb,uncached:record.uncached_gb,reset:record.reset_date,asOf:record.created_at,shared:true};
+    localStorage.setItem(key,JSON.stringify(value));setManual(value);setCached(String(value.cached));setUncached(String(value.uncached));setReset(value.reset);
+   }
+  }catch{/* Server reading still shown with storage disabled below. */
+   if(record.kind==="usage_cleared")setManual(null);
+   else if(record.kind==="usage_snapshot"&&isNumber(record.cached_gb)&&isNumber(record.uncached_gb)&&record.reset_date)setManual({cached:record.cached_gb,uncached:record.uncached_gb,reset:record.reset_date,asOf:record.created_at,shared:true});
+  }
+ },[key,record]);
  const live=usage?.state==="available"&&usage.metrics;
  const stale=manual?Date.parse(manual.reset+"T00:00:00+05:30")<=Date.now()||Date.now()-Date.parse(manual.asOf)>86400000:false;
  function manualMetric(v:number):Metric{return {used:v,limit:5,remaining:Math.max(0,5-v),percent:100*v/5}}
  const metrics=live?usage!.metrics:manual?{cached:manualMetric(manual.cached),uncached:manualMetric(manual.uncached)}:undefined;
- function save(){
+ async function save(){
   const a=Number(cached),b=Number(uncached);
-  if(!cached.trim()||!uncached.trim()||!isNumber(a)||!isNumber(b)||!/^\d{4}-\d{2}-\d{2}$/.test(reset)||Date.parse(reset+"T00:00:00+05:30")<=Date.now()){setMsg("Enter both usage values and a future reset date from the Supabase usage page.");return;}
-  const value={cached:a,uncached:b,reset,asOf:new Date().toISOString()};
-  try{localStorage.setItem(key,JSON.stringify(value));setManual(value);setMsg("Snapshot saved on this browser only.");}catch{setMsg("Could not save snapshot in this browser.");}
+  if(!cached.trim()||!uncached.trim()||!isNumber(a)||!isNumber(b)||a>1000000||b>1000000||!/^\d{4}-\d{2}-\d{2}$/.test(reset)||Date.parse(reset+"T00:00:00+05:30")<=Date.now()){setMsg("Enter both usage values and a future reset date from the Supabase usage page.");return;}
+  setSaving(true);
+  try{
+   const r=await safeParseApiResponse<{record:AdminRecord}>(await adminFetch("/api/admin/continuity/records",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({action:"save_usage",slot,cached:a,uncached:b,reset})}),"Shared save unavailable");
+   if(!r.ok||!r.data?.record)throw Error("Shared save unavailable");
+   const row=r.data.record;
+   const value={cached:Number(row.cached_gb),uncached:Number(row.uncached_gb),reset:row.reset_date||reset,asOf:row.created_at,shared:true};
+   setManual(value);try{localStorage.setItem(key,JSON.stringify(value))}catch{/* Optional cache */}
+   setMsg("Shared snapshot saved.");onChange();
+  }catch{
+   const value={cached:a,uncached:b,reset,asOf:new Date().toISOString(),shared:false};
+   try{localStorage.setItem(key,JSON.stringify(value));setManual(value);setMsg("Shared save not confirmed. Saved in this browser only; retry when connected.");}catch{setMsg("Could not save snapshot.");}
+  }finally{setSaving(false);}
+ }
+ async function clear(){
+  setSaving(true);
+  try{
+   const r=await safeParseApiResponse<{record:AdminRecord}>(await adminFetch("/api/admin/continuity/records",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({action:"clear_usage",slot})}),"Shared clear unavailable");
+   if(!r.ok||!r.data?.record)throw Error("Shared clear unavailable");
+   try{localStorage.removeItem(key)}catch{/* Optional cache */}
+   setManual(null);setCached("");setUncached("");setReset("");setMsg("Shared snapshot cleared.");onChange();
+  }catch{setMsg("Shared clear could not be confirmed. Existing snapshot retained.");}
+  finally{setSaving(false);}
  }
  const state=!usage?"Usage request unavailable":usage?.state==="permission_denied"?"Billing token denied":usage?.state==="rate_limited"?"Billing API rate-limited":usage?.state==="unavailable"?"Billing API unavailable":"Billing token not configured";
  const rows=live?(usage?.daily??[]):[];
  const max=Math.max(.01,...rows.map(r=>(r.cached??0)+(r.uncached??0)));
  return <article className={styles.usageCard}>
-  <div className={styles.cardHeading}><div><h4>{DB[slot].title} organization</h4><p>{usage?.plan==="free"||!usage?"Free plan":"Plan: "+usage.plan} · organization total</p></div><span className={styles.pill+" "+(live?styles.greenPill:stale?styles.amberPill:styles.neutralPill)}>{live?"Billing API":manual?(stale?"Stale snapshot":"Manual snapshot"):"Not connected"}</span></div>
+  <div className={styles.cardHeading}><div><h4>{DB[slot].title} organization</h4><p>{usage?.plan==="free"||!usage?"Free plan":"Plan: "+usage.plan} · organization total</p></div><span className={styles.pill+" "+(live?styles.greenPill:stale?styles.amberPill:styles.neutralPill)}>{live?"Billing API":manual?(stale?"Stale snapshot":manual.shared?"Manual · shared":"Manual · local"):"No reading"}</span></div>
   <Meter label="Cached egress" metric={metrics?.cached}/><Meter label="Uncached egress" metric={metrics?.uncached}/>
   {rows.length>0&&<div className={styles.trend}><div className={styles.micro}>Daily transfer · cached / uncached</div><div className={styles.bars} role="img" aria-label="Daily cached and uncached usage; hover bars for values">{rows.map((r,i)=><div key={r.date+i} className={styles.bar} title={r.date.slice(0,10)+": cached "+fmt(r.cached)+" GB; uncached "+fmt(r.uncached)+" GB"}><span style={{height:((r.uncached??0)/max*100)+"%",background:"#94a3b8"}}/><span style={{height:((r.cached??0)/max*100)+"%",background:"#14b8a6"}}/></div>)}</div></div>}
-  <div className={styles.usageFoot}><span><Clock3 size={15}/> Reset: <strong>{live?dt(usage?.periodEnd):manual?manual.reset:"Not measured"}</strong></span><small>{live?"Fetched "+dt(usage?.asOf):manual?"Recorded "+dt(manual.asOf):state}</small></div>
+  <div className={styles.usageFoot}><span><Clock3 size={15}/> Reset: <strong>{live?dt(usage?.periodEnd):manual?manual.reset:"Not measured"}</strong></span><small>{live?"Fetched "+dt(usage?.asOf):manual?"Recorded "+dt(manual.asOf)+(manual.shared?" · shared reading":" · browser only"):state}</small></div>
   {stale&&!live&&<p className={styles.warningText}>Update old values before making decisions.</p>}
   <a className={styles.link} href={"https://supabase.com/dashboard/org/"+DB[slot].org+"/usage"} target="_blank" rel="noreferrer">Open official usage dashboard <ExternalLink size={14}/></a>
-  {!live&&<details className={styles.manual}><summary>Enter official usage snapshot</summary><p>Copy the current cycle's cached and uncached GB separately. This is a manual reading, not a live integration.</p><div className={styles.manualGrid}>
+  {!live&&<details className={styles.manual}><summary>Enter official usage snapshot</summary><p>Copy the current cycle's cached and uncached GB separately. No billing token required. Shared readings are saved on Alternative; browser cache is used if that service is unavailable. This is not live usage.</p><div className={styles.manualGrid}>
     <label>Cached GB<input type="number" min="0" step="0.01" value={cached} onChange={e=>setCached(e.target.value)}/></label>
     <label>Uncached GB<input type="number" min="0" step="0.01" value={uncached} onChange={e=>setUncached(e.target.value)}/></label>
     <label>Next reset<input type="date" value={reset} onChange={e=>setReset(e.target.value)}/></label>
-   </div><div className={styles.actions}><button className={styles.secondary} onClick={save}>Save snapshot</button>{manual&&<button className={styles.secondary} onClick={()=>{try{localStorage.removeItem(key);setManual(null);setCached("");setUncached("");setReset("");setMsg("Snapshot cleared.");}catch{setMsg("Could not clear browser storage.")}}}>Clear</button>}</div>{msg&&<p role="status">{msg}</p>}</details>}
+   </div><div className={styles.actions}><button className={styles.secondary} disabled={saving} onClick={()=>void save()}>{saving?"Saving…":"Save snapshot"}</button>{manual&&<button className={styles.secondary} disabled={saving} onClick={()=>void clear()}>Clear</button>}</div>{msg&&<p role="status">{msg}</p>}</details>}
  </article>
 }
 function PaymentCard({slot,overview}:{slot:Slot;overview?:Overview}){
@@ -76,17 +111,19 @@ function PaymentCard({slot,overview}:{slot:Slot;overview?:Overview}){
 function Stat({label,value,alert=false}:{label:string;value:unknown;alert?:boolean}){return <div className={styles.stat}><span>{label}</span><strong className={alert&&typeof value==="number"&&value>0?styles.warningText:""}>{fmt(value)}</strong></div>}
 export default function ContinuityPanel(){
  const [data,setData]=useState<Data>({}),[usage,setUsage]=useState<Record<Slot,Usage>|null>(null),[busy,setBusy]=useState(false),[loading,setLoading]=useState(true),[message,setMessage]=useState(""),[last,setLast]=useState("");
+ const [records,setRecords]=useState<Records|null>(null);
+ const refreshRecords=useCallback(async()=>{try{const r=await safeParseApiResponse<Records>(await adminFetch("/api/admin/continuity/records"),"Shared history unavailable");setRecords(r.ok&&r.data?r.data:null)}catch{setRecords(null)}},[]);
  const [previewSource,setPreviewSource]=useState<Slot|null>(null);
  const [url,setUrl]=useState(""),[version,setVersion]=useState(""),[name,setName]=useState(""),[confirmed,setConfirmed]=useState(false);
  const refresh=useCallback(async()=>{
-  setLoading(true);setMessage("");
+  setLoading(true);setMessage("");void refreshRecords();
   try{
    const [r,u]=await Promise.allSettled([adminFetch("/api/admin/continuity").then(v=>safeParseApiResponse<Data>(v,"Continuity unavailable")),adminFetch("/api/admin/continuity/usage").then(v=>safeParseApiResponse<{usage:Record<Slot,Usage>}>(v,"Billing unavailable"))]);
    if(r.status==="fulfilled"&&r.value.ok&&r.value.data){const d=r.value.data;setData(prev=>({...prev,...d}));setLast(new Date().toISOString());const c=d.config;if(c){setUrl(c.downloadUrl);setVersion(c.releaseVersion);setName(c.releaseName);}}
    else{setData(prev=>({...prev,config:null,health:null,overview:null,summary:null,directions:null,error:"Could not refresh routing or database health."}));setMessage("Database refresh failed. Retry.");}
    if(u.status==="fulfilled"&&u.value.ok&&u.value.data)setUsage(u.value.data.usage);else setUsage(null);
   }finally{setLoading(false);}
- },[]);
+ },[refreshRecords]);
  useEffect(()=>{void refresh()},[refresh]);
  async function action(body:Record<string,unknown>){
   setBusy(true);setMessage("");
@@ -124,7 +161,10 @@ export default function ContinuityPanel(){
    </div>
    <div className={styles.sectionTitle}><Activity size={20}/><h3>Egress & quota monitor</h3></div>
    <p className={styles.sectionSub}>Separate monthly allowances for cached and uncached traffic. Warnings at 75% and 90%; no automatic database switch.</p>
-   <div className={styles.two}>{slots.map(slot=><UsageCard key={slot} slot={slot} usage={usage?.[slot]}/>)}</div>
+   <div className={styles.two}>{slots.map(slot=><UsageCard key={slot} slot={slot} usage={usage?.[slot]} record={records?.latest?.[slot]} onChange={()=>void refreshRecords()}/>)}</div>
+   <div className={styles.sectionTitle}><Clock3 size={20}/><h3>Admin activity</h3><span className={styles.pill+" "+(records?.state==="available"?styles.greenPill:styles.amberPill)}>{records?.state==="available"?"Shared history":"Shared history unavailable"}</span></div>
+   <p className={styles.sectionSub}>Recent manual quota readings and completed membership copies. No account details or payment identifiers are displayed.</p>
+   <div className={styles.checklist}>{records?.state==="available"&&records.history.length?records.history.map(row=><div key={row.id}><Clock3 size={16}/><span><strong>{row.kind==="sync_copy"?"Membership copy":row.kind==="usage_snapshot"?"Usage snapshot":"Usage cleared"} · {DB[row.slot].title}</strong><br/>{row.kind==="sync_copy"?fmt(row.accounts)+" account(s), "+fmt(row.receipts)+" receipt(s)":row.kind==="usage_snapshot"?fmt(row.cached_gb)+" GB cached · "+fmt(row.uncached_gb)+" GB uncached · reset "+row.reset_date:"Manual reading removed"}</span><b>{dt(row.created_at)}</b></div>):<div><Info size={16}/><span>{records?.state==="available"?"No recorded activity yet.":"History will return when Alternative is reachable. Cached manual readings remain available in this browser."}</span></div>}</div>
    <div className={styles.sectionTitle}><WalletCards size={20}/><h3>Payment monitoring</h3></div>
    <p className={styles.sectionSub}>Read-only counts from each database. No payments are created, cancelled or settled here.</p>
    <div className={styles.two}>{slots.map(slot=><PaymentCard key={slot} slot={slot} overview={data.overview?.[slot]}/>)}</div>
