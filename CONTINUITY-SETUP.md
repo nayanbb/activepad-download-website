@@ -48,3 +48,6 @@ When a control store is configured, it takes precedence; no stale env link is re
 - No production merge, deployment, payment change or APK distribution without owner approval.
 
 Unit tests: `node --test lib/continuity/*.test.mjs`.
+
+## Egress & quota monitor
+The Database Management panel now shows both organization's cached and uncached egress separately. Both Free plans have a 5 GB allowance for each category; usage is organization-wide, not per project. The monitor queries the official (alpha) Supabase Management API for billing cycle and egress meters only. For live figures, set sensitive Production environment variables `ACTIVEPAD_ORIGINAL_BILLING_TOKEN` and `ACTIVEPAD_ALTERNATIVE_BILLING_TOKEN` to fine-grained, organization-scoped tokens with `billing_read` permissions. Database service keys cannot serve as billing tokens. No usage values are invented when the API is unavailable; the admin can record official dashboard snapshots locally in their browser. These are not live telemetry and are marked stale after 24 hours or reset date. This monitor does not change plans, payments, backend routing or cloud objects.
