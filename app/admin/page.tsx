@@ -14,6 +14,7 @@ import {
   validateExternalDownloadUrl,
   isValidExternalDownloadUrl,
 } from "@/lib/url-validator";
+import ContinuityPanel from "@/components/admin/ContinuityPanel";
 import DialogueManagementPanel from "@/components/admin/DialogueManagementPanel";
 import VisitorStatsPanel from "@/components/admin/VisitorStatsPanel";
 import AppUpdateManagementSection from "@/components/admin/AppUpdateManagementSection";
@@ -429,6 +430,7 @@ export default function Admin() {
             </div>
 
             <nav className="admin-nav-pills" aria-label="Admin sections">
+              <a href="#admin-continuity">Database Management</a>
               <a href="#admin-apk-releases">APK Releases</a>
               <a href="#admin-update-apk">Update APK Settings</a>
               <a href="#admin-dialogue-packs">Dialogue Packs</a>
@@ -436,6 +438,8 @@ export default function Admin() {
               <a href="#admin-visitor-stats">Visitor Statistics</a>
             </nav>
           </div>
+
+          <ContinuityPanel />
 
           {/* Active Release Status Card */}
           {activeRelease && (

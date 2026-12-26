@@ -1,3 +1,4 @@
+import { independentRelease } from "@/lib/continuity/release.mjs";
 import { NextResponse } from "next/server";
 import { getPublicAppUpdateSettings } from "@/lib/app-update-config";
 import { isValidExternalDownloadUrl } from "@/lib/url-validator";
@@ -105,6 +106,8 @@ function renderUnavailableHtml(reason?: string) {
 
 // GET /api/update-download - Redirects users to the configured Update APK download URL
 export async function GET() {
+  const emergency = await independentRelease();
+  if(emergency)return NextResponse.redirect(emergency.downloadUrl,{status:302,headers:{"Cache-Control":"no-store"}});
   const settings = await getPublicAppUpdateSettings();
   const isEnabled = Boolean(settings.update_enabled ?? settings.is_enabled);
   const targetUrl = (settings.update_download_url || settings.update_url || "").trim();
