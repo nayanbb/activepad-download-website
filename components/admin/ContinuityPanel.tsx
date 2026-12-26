@@ -58,6 +58,7 @@ function UsageCard({slot,usage}:{slot:Slot;usage?:Usage}){
 function Stat({label,value,alert=false}:{label:string;value:unknown;alert?:boolean}){return <div className={styles.stat}><span>{label}</span><strong className={alert&&typeof value==="number"&&value>0?styles.warningText:""}>{fmt(value)}</strong></div>}
 export default function ContinuityPanel(){
  const [data,setData]=useState<Data>({}),[usage,setUsage]=useState<Record<Slot,Usage>|null>(null),[busy,setBusy]=useState(false),[loading,setLoading]=useState(true),[message,setMessage]=useState(""),[last,setLast]=useState("");
+ const [previewSource,setPreviewSource]=useState<Slot|null>(null);
  const [url,setUrl]=useState(""),[version,setVersion]=useState(""),[name,setName]=useState(""),[confirmed,setConfirmed]=useState(false);
  const refresh=useCallback(async()=>{
   setLoading(true);setMessage("");
@@ -74,17 +75,19 @@ export default function ContinuityPanel(){
   try{
    const r=await safeParseApiResponse<Data>(await adminFetch("/api/admin/continuity",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)}),"Action failed");
    if(!r.ok||!r.data)throw Error(r.errorMessage);
-   setData(d=>({...d,...r.data}));setConfirmed(false);await refresh();setMessage("Read-only action completed. Review the result.");
+   setData(d=>({...d,...r.data}));setConfirmed(false);await refresh();setMessage(body.action==="preview"?"Read-only preview completed. No records changed.":"Action completed.");
   }catch(e){setMessage(e instanceof Error?e.message:"Action failed");}finally{setBusy(false);}
  }
  const c=data.config,s=data.summary,locked=!data.writesEnabled;
  const cards=[["Matching accounts","matching"],["Missing accounts","missing"],["Missing receipts","receiptsMissing"],["Standby has newer records","destinationAhead"],["Independent accounts","independent"],["Conflicts","conflicts"]];
  const pending=Number(s?.recentPending??0)+Number(s?.targetRecentPending??0);
+ const direction=previewSource??c?.active??"original";
+ const result=data.result;
  return <section id="admin-continuity" className={styles.shell}>
   <div className={styles.header}>
    <div className={styles.headerTop}><div className={styles.titleWrap}><div className={styles.headerIcon}><Database size={24}/></div><div><h2>Database control center</h2><p>Activepad Max · Continuity & health</p></div></div><button className={styles.refresh} onClick={()=>void refresh()} disabled={loading||busy}><RefreshCw size={16} className={loading?styles.spin:""}/>{loading?"Refreshing…":"Refresh"}</button></div>
    <div className={styles.routing}><div><span className={styles.kicker}>CONFIGURED ACTIVE BACKEND</span><div className={styles.activeTitle}><span className={styles.dot+" "+(c?styles.greenDot:styles.greyDot)}/>{c?DB[c.active].title:"Unknown"}</div><span className={styles.darkMuted}>{c?DB[c.active].ref:"Routing unavailable"}</span></div><div className={styles.routeMeta}><span className={styles.routeBadge}>{c?.mode==="normal"?"Normal routing":c?.mode==="maintenance"?"Maintenance mode":"Unknown mode"}</span><span>Revision {c?.epoch??"—"}</span><span>Checked {dt(last)}</span></div></div>
-   <div className={styles.routeNote}><Info size={16}/><span>Applies to the continuity APK. Existing published APKs may still use their compiled backend. Maintenance restricts new payments on route-aware clients; it does not stop legacy orders.</span></div>
+   <div className={styles.routeNote}><Info size={16}/><span>This is the configured route, not a measurement of which database installed APKs actually use. The current signed APK has hardcoded alternative endpoints. Maintenance only restricts new payments on correctly route-aware clients; legacy orders may continue.</span></div>
   </div>
   <div className={styles.body}>
    {data.error&&<div className={styles.notice} role="status"><AlertTriangle size={18}/>{data.error}</div>}
@@ -110,16 +113,21 @@ export default function ContinuityPanel(){
     <div><AlertTriangle size={18}/><span>Reverse sync & revocation reconciliation</span><b>Not enabled</b></div>
     <div><AlertTriangle size={18}/><span>Signed APK login & payment device tests</span><b>Pending</b></div>
    </div>
+   <div className={styles.notice}><Info size={18}/><span>Switching and membership writes are blocked deliberately. {locked?"Configuration write access is not configured. ":""}{pending>0?pending+" recent pending payment(s) require reconciliation. ":""}{Number(s?.destinationAhead??0)>0?"The standby has newer membership evidence. ":""}The signed APK must pass login, payment and routing tests before cutover.</span></div>
+   <div className={styles.releaseForm}>
+    <label>Preview synchronization direction<select value={direction} onChange={e=>{setPreviewSource(e.target.value as Slot);setData(d=>({...d,result:undefined}));setMessage("");}} disabled={busy||loading}><option value="original">Original → Alternative</option><option value="alternative">Alternative → Original</option></select></label>
    <div className={styles.actions}>
-    <button className={styles.primary} disabled={busy||loading||!s} onClick={()=>void action({action:"preview"})}><ShieldCheck size={17}/> Preview membership sync</button>
+    <button className={styles.primary} disabled={busy||loading||!s} onClick={()=>void action({action:"preview",source:direction})}><ShieldCheck size={17}/> Preview membership sync</button>
     <button className={styles.secondary} disabled title="Requires verified bidirectional reconciliation"><LockKeyhole size={15}/> Synchronize now</button>
     <button className={styles.secondary} disabled title="Requires verified order gates and signed release"><ArrowRightLeft size={16}/> Switch database</button>
    </div>
+   </div>
    <p className={styles.micro}>Preview is read-only. Payment webhooks and existing app behavior are not changed.</p>
    {message&&<p role="status" className={styles.notice}>{message}</p>}
-   {data.result&&<details className={styles.manual}><summary>Preview result</summary><pre className={styles.result}>{JSON.stringify(data.result,null,2)}</pre></details>}
+   {result&&result.preview===true&&<div className={styles.releaseForm} role="status"><div className={styles.cardHeading}><h4>{result.source==="original"?"Original → Alternative":"Alternative → Original"}</h4><span className={styles.pill+" "+styles.greenPill}>Read-only preview</span></div><div className={styles.statGrid}><Stat label="Would synchronize" value={result.planned}/><Stat label="Already matching" value={result.matching}/><Stat label="Newer at destination" value={result.destinationAhead} alert/><Stat label="Conflicts" value={result.conflicts} alert/><Stat label="Missing receipts" value={result.receiptsMissing} alert/><Stat label="Records actually changed" value={result.applied}/></div><p className={styles.micro}>Preview only; never overwrites newer renewals or starts a database switch.</p><details className={styles.manual}><summary>Technical details</summary><pre className={styles.result}>{JSON.stringify(result,null,2)}</pre></details></div>}
    <div className={styles.sectionTitle}><ArrowDownToLine size={20}/><h3>Emergency APK download</h3><span className={styles.pill+" "+(c?.publishDownload?styles.greenPill:styles.neutralPill)}>{c?.publishDownload?"Published":"Not published"}</span></div>
    <p className={styles.sectionSub}>Independent external download for a verified, correctly signed upgrade. The existing public download is unchanged.</p>
+   {locked&&<div className={styles.notice}><LockKeyhole size={18}/><span>Publication disabled: the server has no configuration write token. Keep the existing public APK link until the signed update passes device tests.</span></div>}
    <div className={styles.releaseForm}>
     <label>MediaFire file URL<input type="url" value={url} onChange={e=>setUrl(e.target.value)} disabled={locked}/></label>
     <div className={styles.two}><label>APK versionCode<input inputMode="numeric" value={version} onChange={e=>setVersion(e.target.value)} disabled={locked}/></label><label>Release name<input value={name} onChange={e=>setName(e.target.value)} disabled={locked}/></label></div>
