@@ -2,7 +2,8 @@
 import {useCallback,useEffect,useState} from "react";
 import {adminFetch,safeParseApiResponse} from "@/lib/admin-client-api";
 type Config={active:"original"|"alternative";mode:"normal"|"maintenance";epoch:number;publishDownload:boolean;downloadUrl:string;releaseVersion:string;releaseName:string};
-type Data={config?:Config|null;summary?:Record<string,number|string>|null;result?:Record<string,unknown>;error?:string|null;writesEnabled?:boolean;switchAvailable?:boolean};
+type Health={state:string;eligible?:number;exported?:number;linkedReceipts?:number;pending?:number;unlinkedVerified?:number};
+type Data={health?:Record<"original"|"alternative",Health>|null;config?:Config|null;summary?:Record<string,number|string>|null;result?:Record<string,unknown>;error?:string|null;writesEnabled?:boolean;switchAvailable?:boolean};
 export default function ContinuityPanel(){
  const [data,setData]=useState<Data>({}),[busy,setBusy]=useState(false),[message,setMessage]=useState("");
  const [url,setUrl]=useState(""),[version,setVersion]=useState(""),[name,setName]=useState(""),[confirmed,setConfirmed]=useState(false);
@@ -31,6 +32,9 @@ export default function ContinuityPanel(){
   <p>Routing: <strong>{c?.active??"Not configured"}</strong> · {c?.mode??"Unavailable"} · revision {c?.epoch??"—"}</p>
   {c&&!data.writesEnabled&&<p role="status">Read-only configuration. No production changes can be made here.</p>}
   {data.error&&<p role="status" style={{color:"#b45309"}}>{data.error}</p>}
+  {data.health&&<div style={{display:"grid",gridTemplateColumns:"repeat(auto-fit,minmax(200px,1fr))",gap:12,marginBottom:16}}>
+    {(["original","alternative"] as const).map(slot=>{const h=data.health![slot];return <div key={slot} style={{border:"1px solid #cbd5e1",borderRadius:8,padding:12}}><strong>{slot==="original"?"Original":"Alternative"}</strong><p>{h.state==="available"?"Exporter available":h.state==="not_configured"?"Server credential not configured":"Exporter unavailable"}</p>{h.state==="available"&&<small>Premium accounts: {h.eligible} · linked receipts: {h.linkedReceipts} · pending: {h.pending} · unlinked verified: {h.unlinkedVerified}</small>}</div>})}
+  </div>}
   {s&&<div style={{display:"grid",gridTemplateColumns:"repeat(auto-fit,minmax(150px,1fr))",gap:12,marginBottom:16}}>
     {cards.map(([label,key])=><div key={key} style={{border:"1px solid #cbd5e1",borderRadius:8,padding:12}}><small>{label}</small><div style={{fontSize:24,fontWeight:700}}>{s[key]??"—"}</div></div>)}
   </div>}

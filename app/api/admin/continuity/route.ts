@@ -1,6 +1,6 @@
 import { verifyAdminSessionRequest } from "@/lib/admin-session";
 import { makeControlStore, validateRelease } from "@/lib/continuity/control.mjs";
-import { makeContinuity, makeTransport } from "@/lib/continuity/sync.mjs";
+import { inspectContinuity, makeContinuity, makeTransport } from "@/lib/continuity/sync.mjs";
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
 export const maxDuration = 60;
@@ -14,10 +14,9 @@ export async function GET(request: Request) {
   try {
     const store = makeControlStore();
     const config = writesEnabled() ? (await store.readAdmin()).config : await store.readPublic();
-    let summary = null;
-    if(config) { try { summary = await transport().status(config.active); } catch { /* endpoints may be offline */ } }
-    return json({config,summary,writesEnabled:writesEnabled(),switchAvailable:false,
-      error:config&&!summary?"Routing is available. Membership comparison requires both approved exporter endpoints and server credentials.":null});
+    const {health,summary} = config ? await inspectContinuity(config.active) : {health:null,summary:null};
+    return json({config,health,summary,writesEnabled:writesEnabled(),switchAvailable:false,
+      error:config&&!summary?"Routing is available. Full comparison requires both exporter endpoints, server credentials and matching identity evidence.":null});
   } catch {return json({config:null,summary:null,writesEnabled:false,switchAvailable:false,error:"Independent configuration store is not configured or unavailable."});}
 }
 export async function POST(request: Request) {
