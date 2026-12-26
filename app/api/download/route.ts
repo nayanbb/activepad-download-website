@@ -1,3 +1,4 @@
+import { independentRelease } from "@/lib/continuity/release.mjs";
 import { NextResponse, after } from "next/server";
 import { createClient } from "@supabase/supabase-js";
 import { isValidExternalDownloadUrl } from "@/lib/url-validator";
@@ -116,6 +117,12 @@ function renderUnavailableHtml(reason?: string) {
 
 export async function GET(request: Request) {
   try {
+    const emergency = await independentRelease();
+    if (emergency) {
+      const headers = {"Cache-Control":"no-store"};
+      if(new URL(request.url).searchParams.get("format")==="json")return NextResponse.json({version:emergency.releaseVersion,version_name:emergency.releaseName,download_url:emergency.downloadUrl},{headers});
+      return NextResponse.redirect(emergency.downloadUrl,{status:307,headers});
+    }
     const supabase = getSupabase();
     if (!supabase) {
       return new Response(
@@ -207,6 +214,8 @@ export async function GET(request: Request) {
 
 export async function HEAD(request: Request) {
   try {
+    const emergency = await independentRelease();
+    if(emergency)return NextResponse.redirect(emergency.downloadUrl,{status:307,headers:{"Cache-Control":"no-store"}});
     const supabase = getSupabase();
     if (!supabase) {
       return new NextResponse(null, { status: 503 });

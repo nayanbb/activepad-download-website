@@ -1,3 +1,4 @@
+import { independentRelease } from "@/lib/continuity/release.mjs";
 import Link from "next/link";
 import Image from "next/image";
 import {
@@ -136,24 +137,34 @@ function TelegramIcon() {
   );
 }
 
+async function withDeadline<T>(operation: Promise<T>, fallback:T): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([operation,new Promise<T>(resolve=>{timer=setTimeout(()=>resolve(fallback),3000)})]);
+  } catch { return fallback; }
+  finally { if(timer)clearTimeout(timer); }
+}
+
 export default async function Home() {
   // Load release, download count, dialogue packs, and update settings together
-  const [release, totalDownloads, dialogueResult, updateSettings] = await Promise.all([
-    getLatestRelease(),
-    getTotalDownloads(),
-    getPublishedDialoguePacks(),
-    getPublicAppUpdateSettings(),
+  const emergency = await independentRelease();
+  const [databaseRelease, totalDownloads, dialogueResult, updateSettings] = await Promise.all([
+    emergency ? Promise.resolve(null) : getLatestRelease(),
+    emergency ? withDeadline(getTotalDownloads(),0) : getTotalDownloads(),
+    emergency ? withDeadline(getPublishedDialoguePacks(),{packs:[],error:null}) : getPublishedDialoguePacks(),
+    emergency ? Promise.resolve(null) : getPublicAppUpdateSettings(),
   ]);
 
+  const release = databaseRelease;
   // Check if latest active release has a valid external download link
   const rawUrl = (release?.download_url || release?.file_path || "").trim();
-  const hasActiveDownloadLink = Boolean(release && isValidExternalDownloadUrl(rawUrl));
+  const hasActiveDownloadLink = Boolean(emergency || (release && isValidExternalDownloadUrl(rawUrl)));
   // Download APK button always routes through /api/download to preserve download tracking and counter
   const downloadUrl = "/api/download";
 
   // Check if admin has enabled the separate Update APK button
-  const isUpdateEnabled = Boolean(updateSettings.update_enabled ?? updateSettings.is_enabled);
-  const updateTargetUrl = (updateSettings.update_download_url || updateSettings.update_url || "").trim();
+  const isUpdateEnabled = Boolean(emergency || (updateSettings?.update_enabled ?? updateSettings?.is_enabled));
+  const updateTargetUrl = (emergency?.downloadUrl || updateSettings?.update_download_url || updateSettings?.update_url || "").trim();
   const hasValidUpdateUrl = isValidExternalDownloadUrl(updateTargetUrl);
   const updateDownloadUrl =
     isUpdateEnabled && hasValidUpdateUrl
@@ -242,7 +253,7 @@ export default async function Home() {
                   rel="noopener noreferrer"
                   className="update-download-btn"
                 >
-                  <RefreshCw size={18} /> {updateSettings.button_text || "Update APK"}
+                  <RefreshCw size={18} /> {updateSettings?.button_text || "Update APK"}
                   <ArrowUpRight size={17} />
                 </a>
               )}
@@ -408,7 +419,7 @@ export default async function Home() {
                   rel="noopener noreferrer"
                   className="update-download-btn"
                 >
-                  <RefreshCw size={18} /> {updateSettings.button_text || "Update APK"}
+                  <RefreshCw size={18} /> {updateSettings?.button_text || "Update APK"}
                 </a>
               )}
             </div>
@@ -426,14 +437,14 @@ export default async function Home() {
 
               <span className="release-status">
                 <span className="live-dot" />
-                {release ? "LATEST RELEASE" : "RELEASE INFORMATION"}
+                {emergency || release ? "LATEST RELEASE" : "RELEASE INFORMATION"}
               </span>
             </div>
 
             <span className="release-label">ACTIVEPAD ANDROID</span>
 
             <h3>
-              {release
+              {emergency ? emergency.releaseName : release
                 ? release.version_name
                   ? `${release.version_name} (v${release.version})`
                   : `Version ${release.version}`
@@ -441,7 +452,7 @@ export default async function Home() {
             </h3>
 
             <p>
-              {release?.release_notes ||
+              {emergency ? "Download the verified Activepad Max update." : release?.release_notes ||
                 "The latest app version and release notes will appear here."}
             </p>
 
@@ -452,7 +463,7 @@ export default async function Home() {
               <strong>
                 {release
                   ? new Date(release.updated_at || release.created_at).toLocaleDateString()
-                  : "Stay tuned"}
+                  : emergency ? "Available now" : "Stay tuned"}
               </strong>
             </div>
 
