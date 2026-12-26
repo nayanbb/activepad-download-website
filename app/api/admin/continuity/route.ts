@@ -1,6 +1,7 @@
 import { verifyAdminSessionRequest } from "@/lib/admin-session";
 import { makeControlStore, validateRelease } from "@/lib/continuity/control.mjs";
 import { inspectContinuity, makeContinuity, makeTransport } from "@/lib/continuity/sync.mjs";
+import { readAllOverview } from "@/lib/continuity/overview.mjs";
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
 export const maxDuration = 60;
@@ -11,13 +12,16 @@ const transport = () => makeContinuity({original:makeTransport("original"),alter
 export async function GET(request: Request) {
   const auth = verifyAdminSessionRequest(request);
   if (!auth.ok) return json({error:auth.error,expired:auth.expired},auth.status);
-  try {
-    const store = makeControlStore();
-    const config = writesEnabled() ? (await store.readAdmin()).config : await store.readPublic();
-    const {health,summary} = config ? await inspectContinuity(config.active) : {health:null,summary:null};
-    return json({config,health,summary,writesEnabled:writesEnabled(),switchAvailable:false,
-      error:config&&!summary?"Routing is available. Full comparison requires both exporter endpoints, server credentials and matching identity evidence.":null});
-  } catch {return json({config:null,summary:null,writesEnabled:false,switchAvailable:false,error:"Independent configuration store is not configured or unavailable."});}
+  // Monitoring must continue if the independent routing service is unavailable.
+  const configPromise = (async()=>{try{
+    const store=makeControlStore();
+    return writesEnabled() ? (await store.readAdmin()).config : await store.readPublic();
+  }catch{return null}})();
+  const [config,overview] = await Promise.all([configPromise,readAllOverview()]);
+  const source = config?.active??"original";
+  const {health,summary,directions} = await inspectContinuity(source);
+  return json({config,health,summary,directions,summarySource:source,overview,writesEnabled:writesEnabled()&&Boolean(config),switchAvailable:false,
+    error:!config?"Independent routing is unavailable. Database monitoring remains read-only.":!summary?"Both exporters and matching identity evidence are required for comparison.":null});
 }
 export async function POST(request: Request) {
   const auth = verifyAdminSessionRequest(request);

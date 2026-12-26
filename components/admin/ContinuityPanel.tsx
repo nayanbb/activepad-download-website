@@ -5,8 +5,10 @@ import {adminFetch,safeParseApiResponse} from "@/lib/admin-client-api";
 import styles from "./ContinuityPanel.module.css";
 type Slot="original"|"alternative";
 type Config={active:Slot;mode:"normal"|"maintenance";epoch:number;publishDownload:boolean;downloadUrl:string;releaseVersion:string;releaseName:string};
-type Health={state:string;eligible?:number;exported?:number;linkedReceipts?:number;pending?:number;unlinkedVerified?:number};
-type Data={health?:Record<Slot,Health>|null;config?:Config|null;summary?:Record<string,number|string>|null;result?:Record<string,unknown>;error?:string|null;writesEnabled?:boolean;switchAvailable?:boolean};
+type Health={state:string;eligible?:number;exported?:number;active?:number|null;inactive?:number|null;expiringSoon?:number|null;linkedReceipts?:number;pending?:number;unlinkedVerified?:number;asOf?:string};
+type Overview={state:string;asOf?:string|null;counts?:Record<string,number|null>|null};
+type Direction=Record<string,number|string>;
+type Data={health?:Record<Slot,Health>|null;overview?:Record<Slot,Overview>|null;config?:Config|null;summary?:Direction|null;directions?:Record<Slot,Direction>|null;summarySource?:Slot;result?:Record<string,unknown>;error?:string|null;writesEnabled?:boolean;switchAvailable?:boolean};
 type Metric={used:number;limit:number;remaining:number;percent:number};
 type Usage={state:string;organization:string;plan:string;scope:string;limits:Record<string,number>;periodStart?:string;periodEnd?:string;asOf?:string;metrics?:Record<"cached"|"uncached",Metric>;daily?:{date:string;cached:number|null;uncached:number|null}[]};
 type Manual={cached:number;uncached:number;reset:string;asOf:string};
@@ -38,7 +40,7 @@ function UsageCard({slot,usage}:{slot:Slot;usage?:Usage}){
   const value={cached:a,uncached:b,reset,asOf:new Date().toISOString()};
   try{localStorage.setItem(key,JSON.stringify(value));setManual(value);setMsg("Snapshot saved on this browser only.");}catch{setMsg("Could not save snapshot in this browser.");}
  }
- const state=usage?.state==="permission_denied"?"Billing token denied":usage?.state==="rate_limited"?"Billing API rate-limited":usage?.state==="unavailable"?"Billing API unavailable":"Billing token not configured";
+ const state=!usage?"Usage request unavailable":usage?.state==="permission_denied"?"Billing token denied":usage?.state==="rate_limited"?"Billing API rate-limited":usage?.state==="unavailable"?"Billing API unavailable":"Billing token not configured";
  const rows=live?(usage?.daily??[]):[];
  const max=Math.max(.01,...rows.map(r=>(r.cached??0)+(r.uncached??0)));
  return <article className={styles.usageCard}>
@@ -55,6 +57,22 @@ function UsageCard({slot,usage}:{slot:Slot;usage?:Usage}){
    </div><div className={styles.actions}><button className={styles.secondary} onClick={save}>Save snapshot</button>{manual&&<button className={styles.secondary} onClick={()=>{try{localStorage.removeItem(key);setManual(null);setCached("");setUncached("");setReset("");setMsg("Snapshot cleared.");}catch{setMsg("Could not clear browser storage.")}}}>Clear</button>}</div>{msg&&<p role="status">{msg}</p>}</details>}
  </article>
 }
+function PaymentCard({slot,overview}:{slot:Slot;overview?:Overview}){
+ const c=overview?.counts;
+ const state=overview?.state==="available"?"Connected":overview?.state==="partial"?"Partial data":overview?.state==="not_configured"?"Key not configured":"Unavailable";
+ return <article className={styles.backend}>
+  <div className={styles.cardHeading}><div><h4>{DB[slot].title}</h4><p>Payment records · all time</p></div><span className={styles.pill+" "+(overview?.state==="available"?styles.greenPill:styles.amberPill)}>{state}</span></div>
+  <div className={styles.backendStats}>
+   <Stat label="Verified paid" value={c?.verifiedPaid}/><Stat label="Paid without subscription" value={c?.paidUnlinked} alert/>
+   <Stat label="Unexpired pending" value={c?.openPending} alert/><Stat label="All pending" value={c?.pending}/>
+   <Stat label="Cancelled" value={c?.cancelled}/><Stat label="Failed" value={c?.failed}/>
+   <Stat label="Total payment records" value={c?.totalPayments}/>
+  </div>
+  {isNumber(c?.paidUnlinked)&&c.paidUnlinked>0&&<p className={styles.warningText}>Verified payment(s) need subscription reconciliation. Do not charge the account again automatically.</p>}
+  <p className={styles.micro}>Pending history is not the same as an open checkout. Counts include imported receipts; do not add the two databases as revenue.</p>
+  <p className={styles.micro}>Checked {dt(overview?.asOf??undefined)}</p>
+ </article>
+}
 function Stat({label,value,alert=false}:{label:string;value:unknown;alert?:boolean}){return <div className={styles.stat}><span>{label}</span><strong className={alert&&typeof value==="number"&&value>0?styles.warningText:""}>{fmt(value)}</strong></div>}
 export default function ContinuityPanel(){
  const [data,setData]=useState<Data>({}),[usage,setUsage]=useState<Record<Slot,Usage>|null>(null),[busy,setBusy]=useState(false),[loading,setLoading]=useState(true),[message,setMessage]=useState(""),[last,setLast]=useState("");
@@ -65,7 +83,7 @@ export default function ContinuityPanel(){
   try{
    const [r,u]=await Promise.allSettled([adminFetch("/api/admin/continuity").then(v=>safeParseApiResponse<Data>(v,"Continuity unavailable")),adminFetch("/api/admin/continuity/usage").then(v=>safeParseApiResponse<{usage:Record<Slot,Usage>}>(v,"Billing unavailable"))]);
    if(r.status==="fulfilled"&&r.value.ok&&r.value.data){const d=r.value.data;setData(prev=>({...prev,...d}));setLast(new Date().toISOString());const c=d.config;if(c){setUrl(c.downloadUrl);setVersion(c.releaseVersion);setName(c.releaseName);}}
-   else{setData(prev=>({...prev,config:null,health:null,summary:null,error:"Could not refresh routing or database health."}));setMessage("Database refresh failed. Retry.");}
+   else{setData(prev=>({...prev,config:null,health:null,overview:null,summary:null,directions:null,error:"Could not refresh routing or database health."}));setMessage("Database refresh failed. Retry.");}
    if(u.status==="fulfilled"&&u.value.ok&&u.value.data)setUsage(u.value.data.usage);else setUsage(null);
   }finally{setLoading(false);}
  },[]);
@@ -79,6 +97,9 @@ export default function ContinuityPanel(){
   }catch(e){setMessage(e instanceof Error?e.message:"Action failed");}finally{setBusy(false);}
  }
  const c=data.config,s=data.summary,locked=!data.writesEnabled;
+ const originalCounts=data.overview?.original?.counts,alternativeCounts=data.overview?.alternative?.counts;
+ const unlinked=originalCounts?.paidUnlinked==null||alternativeCounts?.paidUnlinked==null?null:originalCounts.paidUnlinked+alternativeCounts.paidUnlinked;
+ const openPending=originalCounts?.openPending==null||alternativeCounts?.openPending==null?null:originalCounts.openPending+alternativeCounts.openPending;
  const cards=[["Matching accounts","matching"],["Missing accounts","missing"],["Missing receipts","receiptsMissing"],["Standby has newer records","destinationAhead"],["Independent accounts","independent"],["Conflicts","conflicts"]];
  const pending=Number(s?.recentPending??0)+Number(s?.targetRecentPending??0);
  const direction=previewSource??c?.active??"original";
@@ -86,34 +107,41 @@ export default function ContinuityPanel(){
  return <section id="admin-continuity" className={styles.shell}>
   <div className={styles.header}>
    <div className={styles.headerTop}><div className={styles.titleWrap}><div className={styles.headerIcon}><Database size={24}/></div><div><h2>Database control center</h2><p>Activepad Max · Continuity & health</p></div></div><button className={styles.refresh} onClick={()=>void refresh()} disabled={loading||busy}><RefreshCw size={16} className={loading?styles.spin:""}/>{loading?"Refreshing…":"Refresh"}</button></div>
-   <div className={styles.routing}><div><span className={styles.kicker}>CONFIGURED ACTIVE BACKEND</span><div className={styles.activeTitle}><span className={styles.dot+" "+(c?styles.greenDot:styles.greyDot)}/>{c?DB[c.active].title:"Unknown"}</div><span className={styles.darkMuted}>{c?DB[c.active].ref:"Routing unavailable"}</span></div><div className={styles.routeMeta}><span className={styles.routeBadge}>{c?.mode==="normal"?"Normal routing":c?.mode==="maintenance"?"Maintenance mode":"Unknown mode"}</span><span>Revision {c?.epoch??"—"}</span><span>Checked {dt(last)}</span></div></div>
-   <div className={styles.routeNote}><Info size={16}/><span>This is the configured route, not a measurement of which database installed APKs actually use. The current signed APK has hardcoded alternative endpoints. Maintenance only restricts new payments on correctly route-aware clients; legacy orders may continue.</span></div>
+   <div className={styles.routing}><div><span className={styles.kicker}>CONFIGURED ROUTE</span><div className={styles.activeTitle}><span className={styles.dot+" "+(c?styles.greenDot:styles.greyDot)}/>{c?DB[c.active].title:"Unknown"}</div><span className={styles.darkMuted}>{c?DB[c.active].ref:"Routing unavailable"}</span></div><div className={styles.routeMeta}><span className={styles.routeBadge}>{c?.mode==="normal"?"Normal routing":c?.mode==="maintenance"?"Maintenance mode":"Unknown mode"}</span><span>Revision {c?.epoch??"—"}</span><span>Checked {dt(last)}</span></div></div>
+   <div className={styles.routeNote}><Info size={16}/><span>Configuration is not a measurement of installed clients. The owner-tested frozen APK is intended for Alternative; live routing of the final binary has not been independently verified. Maintenance only restricts route-aware clients; older APKs may still create orders.</span></div>
   </div>
   <div className={styles.body}>
    {data.error&&<div className={styles.notice} role="status"><AlertTriangle size={18}/>{data.error}</div>}
    <div className={styles.sectionTitle}><Database size={20}/><h3>Backend health</h3></div>
    <div className={styles.two}>
     {slots.map(slot=>{const h=data.health?.[slot],active=c?.active===slot,healthy=h?.state==="available";return <article key={slot} className={styles.backend+" "+(active?styles.backendActive:"")}>
-      <div className={styles.cardHeading}><div><div className={styles.backendName}><Database size={20}/><h4>{DB[slot].title}</h4></div><p className={styles.ref}>{DB[slot].ref}</p></div><span className={styles.pill+" "+(active?styles.greenPill:styles.neutralPill)}>{c?(active?"ACTIVE ROUTE":"STANDBY"):"UNKNOWN"}</span></div>
+      <div className={styles.cardHeading}><div><div className={styles.backendName}><Database size={20}/><h4>{DB[slot].title}</h4></div><p className={styles.ref}>{DB[slot].ref}</p></div><span className={styles.pill+" "+(active?styles.greenPill:styles.neutralPill)}>{c?(active?"CONFIGURED ROUTE":"OTHER BACKEND"):"UNKNOWN"}</span></div>
       <div className={styles.healthLine}><span className={styles.dot+" "+(healthy?styles.greenDot:styles.greyDot)}/><strong>{healthy?"Membership exporter reachable":h?.state==="not_configured"?"Server key not configured":h?"Exporter unavailable":loading?"Checking…":"Not checked"}</strong></div>
-      <div className={styles.backendStats}><Stat label="Premium accounts" value={h?.eligible}/><Stat label="Verified receipts" value={h?.linkedReceipts}/><Stat label="Pending payments" value={h?.pending} alert/><Stat label="Unlinked receipts" value={h?.unlinkedVerified} alert/></div>
+      <div className={styles.backendStats}><Stat label="Active premium accounts" value={h?.active}/><Stat label="Not currently active" value={h?.inactive}/><Stat label="Eligible premium accounts" value={h?.eligible}/><Stat label="Expiring within 7 days" value={h?.expiringSoon}/><Stat label="Profile records" value={data.overview?.[slot]?.counts?.profiles}/><Stat label="Active premium patches" value={data.overview?.[slot]?.counts?.premiumPatches}/><Stat label="Linked verified receipts" value={h?.linkedReceipts}/><Stat label="Pending (last 30 min)" value={h?.pending} alert/></div>
+      <p className={styles.micro}>Membership snapshot {dt(h?.asOf)}{h?.eligible!==undefined&&h.exported!==h.eligible?" · identity export incomplete":""}</p>
       <a className={styles.link} href={"https://supabase.com/dashboard/project/"+DB[slot].ref} target="_blank" rel="noreferrer">Project dashboard <ExternalLink size={14}/></a>
      </article>})}
    </div>
    <div className={styles.sectionTitle}><Activity size={20}/><h3>Egress & quota monitor</h3></div>
    <p className={styles.sectionSub}>Separate monthly allowances for cached and uncached traffic. Warnings at 75% and 90%; no automatic database switch.</p>
    <div className={styles.two}>{slots.map(slot=><UsageCard key={slot} slot={slot} usage={usage?.[slot]}/>)}</div>
+   <div className={styles.sectionTitle}><WalletCards size={20}/><h3>Payment monitoring</h3></div>
+   <p className={styles.sectionSub}>Read-only counts from each database. No payments are created, cancelled or settled here.</p>
+   <div className={styles.two}>{slots.map(slot=><PaymentCard key={slot} slot={slot} overview={data.overview?.[slot]}/>)}</div>
    <div className={styles.sectionTitle}><ShieldCheck size={20}/><h3>Membership consistency</h3><span className={styles.pill+" "+(s?styles.greenPill:styles.neutralPill)}>{s?"Compared":"Awaiting comparison"}</span></div>
-   {s?<><div className={styles.statGrid}>{cards.map(([label,k])=><Stat key={k} label={label} value={s[k]} alert={k!=="matching"}/>)}</div>{Number(s.destinationAhead)>0&&<div className={styles.notice}><AlertTriangle size={18}/><span>{s.destinationAhead} membership record(s) are newer on standby. Preserve these renewals during reconciliation; don't overwrite them.</span></div>}</>:<p className={styles.sectionSub}>Both exporter connections are required for comparison.</p>}
+   {s?<><p className={styles.sectionSub}>Comparison direction: {data.summarySource==="alternative"?"Alternative → Original":"Original → Alternative"}.</p><div className={styles.statGrid}>{cards.map(([label,k])=><Stat key={k} label={label} value={s[k]} alert={k!=="matching"}/>)}</div>{Number(s.destinationAhead)>0&&<div className={styles.notice}><AlertTriangle size={18}/><span>{s.destinationAhead} membership record(s) are newer on the destination. Preserve these renewals during reconciliation; don't overwrite them.</span></div>}</>:<p className={styles.sectionSub}>Both exporter connections and complete Google identity evidence are required for comparison.</p>}
+   {data.directions&&<div className={styles.two}>{slots.map(slot=>{const d=data.directions![slot];return <article key={slot} className={styles.backend}><div className={styles.cardHeading}><h4>{slot==="original"?"Original → Alternative":"Alternative → Original"}</h4></div><div className={styles.backendStats}><Stat label="Proposed account updates" value={d.planned} alert/><Stat label="Missing accounts" value={d.missing} alert/><Stat label="Missing receipts" value={d.receiptsMissing} alert/><Stat label="Conflicts" value={d.conflicts} alert/><Stat label="Destination newer" value={d.destinationAhead} alert/><Stat label="Destination-only accounts" value={d.independent} alert/></div><p className={styles.micro}>Read-only plan. A proposed update is not an authorization or proof it can be applied.</p></article>})}</div>}
    <div className={styles.sectionTitle}><WalletCards size={20}/><h3>Payments & switch readiness</h3><span className={styles.pill+" "+styles.amberPill}><LockKeyhole size={14}/> Locked</span></div>
    <div className={styles.checklist}>
     <div><CheckCircle2 size={18}/><span>Membership comparison</span><b>{s?"Available":"Not checked"}</b></div>
     <div><Clock3 size={18}/><span>Recent pending payments (both)</span><b>{s?pending:"—"}</b></div>
+    <div><Clock3 size={18}/><span>Unexpired pending orders (both)</span><b>{fmt(openPending)}</b></div>
+    <div><AlertTriangle size={18}/><span>Paid without subscription (both)</span><b className={unlinked!==null&&unlinked>0?styles.warningText:""}>{fmt(unlinked)}</b></div>
     <div><AlertTriangle size={18}/><span>Payment creation freeze & settlement gates</span><b>Not verified</b></div>
     <div><AlertTriangle size={18}/><span>Reverse sync & revocation reconciliation</span><b>Not enabled</b></div>
-    <div><AlertTriangle size={18}/><span>Signed APK login & payment device tests</span><b>Pending</b></div>
+    <div><AlertTriangle size={18}/><span>Frozen APK remote-switch verification</span><b>Not independently verified</b></div>
    </div>
-   <div className={styles.notice}><Info size={18}/><span>Switching and membership writes are blocked deliberately. {locked?"Configuration write access is not configured. ":""}{pending>0?pending+" recent pending payment(s) require reconciliation. ":""}{Number(s?.destinationAhead??0)>0?"The standby has newer membership evidence. ":""}The signed APK must pass login, payment and routing tests before cutover.</span></div>
+   <div className={styles.notice}><Info size={18}/><span>Switching and membership writes are blocked deliberately. {locked?"Configuration write access is not configured. ":""}{pending>0?pending+" recent pending payment(s) require reconciliation. ":""}{Number(s?.destinationAhead??0)>0?"The other backend has newer membership evidence. ":""}{unlinked===null?"Paid-unlinked status is unknown. ":unlinked>0?unlinked+" verified paid receipt(s) lack a subscription. ":""}The frozen APK cannot be assumed to support remote switching.</span></div>
    <div className={styles.releaseForm}>
     <label>Preview synchronization direction<select value={direction} onChange={e=>{setPreviewSource(e.target.value as Slot);setData(d=>({...d,result:undefined}));setMessage("");}} disabled={busy||loading}><option value="original">Original → Alternative</option><option value="alternative">Alternative → Original</option></select></label>
    <div className={styles.actions}>
@@ -127,7 +155,7 @@ export default function ContinuityPanel(){
    {result&&result.preview===true&&<div className={styles.releaseForm} role="status"><div className={styles.cardHeading}><h4>{result.source==="original"?"Original → Alternative":"Alternative → Original"}</h4><span className={styles.pill+" "+styles.greenPill}>Read-only preview</span></div><div className={styles.statGrid}><Stat label="Would synchronize" value={result.planned}/><Stat label="Already matching" value={result.matching}/><Stat label="Newer at destination" value={result.destinationAhead} alert/><Stat label="Conflicts" value={result.conflicts} alert/><Stat label="Missing receipts" value={result.receiptsMissing} alert/><Stat label="Records actually changed" value={result.applied}/></div><p className={styles.micro}>Preview only; never overwrites newer renewals or starts a database switch.</p><details className={styles.manual}><summary>Technical details</summary><pre className={styles.result}>{JSON.stringify(result,null,2)}</pre></details></div>}
    <div className={styles.sectionTitle}><ArrowDownToLine size={20}/><h3>Emergency APK download</h3><span className={styles.pill+" "+(c?.publishDownload?styles.greenPill:styles.neutralPill)}>{c?.publishDownload?"Published":"Not published"}</span></div>
    <p className={styles.sectionSub}>Independent external download for a verified, correctly signed upgrade. The existing public download is unchanged.</p>
-   {locked&&<div className={styles.notice}><LockKeyhole size={18}/><span>Publication disabled: the server has no configuration write token. Keep the existing public APK link until the signed update passes device tests.</span></div>}
+   {locked&&<div className={styles.notice}><LockKeyhole size={18}/><span>Publication disabled: the server has no configuration write token. Keep the existing public APK link until the owner explicitly approves publication of the exact tested APK.</span></div>}
    <div className={styles.releaseForm}>
     <label>MediaFire file URL<input type="url" value={url} onChange={e=>setUrl(e.target.value)} disabled={locked}/></label>
     <div className={styles.two}><label>APK versionCode<input inputMode="numeric" value={version} onChange={e=>setVersion(e.target.value)} disabled={locked}/></label><label>Release name<input value={name} onChange={e=>setName(e.target.value)} disabled={locked}/></label></div>
