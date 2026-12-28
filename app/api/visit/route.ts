@@ -1,6 +1,7 @@
+import {countEvent} from "@/lib/website-analytics";
 import crypto from "node:crypto";
 import { NextResponse } from "next/server";
-import { createPublicServerSupabase } from "@/lib/supabase-public-server";
+
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -29,11 +30,6 @@ export async function POST(request: Request) {
     const userAgent = request.headers.get("user-agent") || "";
     if (CRAWLER_UA_PATTERN.test(userAgent)) {
       return NextResponse.json({ recorded: false, reason: "crawler" });
-    }
-
-    const supabase = createPublicServerSupabase();
-    if (!supabase) {
-      return NextResponse.json({ recorded: false, reason: "supabase_missing" });
     }
 
     let rawVisitorId = "";
@@ -67,19 +63,7 @@ export async function POST(request: Request) {
       .update(`${todayUtc}:${stableAnonymousId}`)
       .digest("hex");
 
-    const { error } = await supabase.rpc("record_website_visit", {
-      p_token_hash: tokenHash,
-      p_count_visit: shouldCountSessionVisit,
-    });
-
-    if (error) {
-      // Gracefully report without breaking public user experience
-      return NextResponse.json({
-        recorded: false,
-        reason: error.code || "rpc_unavailable",
-      });
-    }
-
+    await countEvent({name:"record_website_visit",args:{p_token_hash:tokenHash,p_count_visit:shouldCountSessionVisit}});
     const response = NextResponse.json({
       recorded: true,
       sessionCounted: shouldCountSessionVisit,

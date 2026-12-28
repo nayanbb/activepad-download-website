@@ -1,3 +1,4 @@
+import {websiteUrl} from "@/lib/website-project";
 import { createClient, type SupabaseClient } from "@supabase/supabase-js";
 import { readCleanEnv } from "@/lib/admin-cookie";
 import { verifyAdminSessionRequest } from "@/lib/admin-session";
@@ -48,10 +49,8 @@ function isPublishableOrAnonKey(key: string): boolean {
 export function createServiceRoleSupabase(
   tracker?: TransportErrorTracker
 ): { client: SupabaseClient } | { error: string; status: number } {
-  const url =
-    readCleanEnv("SUPABASE_URL") || readCleanEnv("NEXT_PUBLIC_SUPABASE_URL");
-  const serviceRoleKey = readCleanEnv("SUPABASE_SERVICE_ROLE_KEY");
-
+  const url=websiteUrl;
+  const serviceRoleKey=readCleanEnv("ACTIVEPAD_ALTERNATIVE_SERVICE_KEY");
   if (!url) {
     return {
       error:
@@ -79,7 +78,7 @@ export function createServiceRoleSupabase(
   if (!serviceRoleKey) {
     return {
       error:
-        "Server database privilege key missing: configure SUPABASE_SERVICE_ROLE_KEY in your server environment variables (.env.local / Vercel).",
+        "Server database privilege key missing: configure ACTIVEPAD_ALTERNATIVE_SERVICE_KEY in your server environment variables (.env.local / Vercel).",
       status: 500,
     };
   }
@@ -87,7 +86,7 @@ export function createServiceRoleSupabase(
   if (isPublishableOrAnonKey(serviceRoleKey)) {
     return {
       error:
-        "Invalid SUPABASE_SERVICE_ROLE_KEY: configured value is an anon/publishable key. Replace it with your secret service_role key from Supabase Dashboard -> Project Settings -> API.",
+        "Invalid ACTIVEPAD_ALTERNATIVE_SERVICE_KEY: configured value is an anon/publishable key. Replace it with your secret service_role key from Supabase Dashboard -> Project Settings -> API.",
       status: 500,
     };
   }
@@ -184,7 +183,7 @@ export function classifyDbFailure(
 
   if (error.code === "42501") {
     return {
-      message: `Database permission/RLS error [42501]: ${error.message}. Verify SUPABASE_SERVICE_ROLE_KEY on the server is a real service_role key (not the anon key) and run supabase/dialogue_and_visitors_migration.sql.`,
+      message: `Database permission/RLS error [42501]: ${error.message}. Verify ACTIVEPAD_ALTERNATIVE_SERVICE_KEY on the server is a real service_role key (not the anon key) and run supabase/dialogue_and_visitors_migration.sql.`,
       status: 500,
       transportError: false,
     };
@@ -197,7 +196,7 @@ export function classifyDbFailure(
     return {
       message: `Invalid Supabase service key configuration [${
         error.code || "AUTH"
-      }]: verify SUPABASE_SERVICE_ROLE_KEY matches this Supabase project.`,
+      }]: verify ACTIVEPAD_ALTERNATIVE_SERVICE_KEY matches this Supabase project.`,
       status: 500,
       transportError: false,
     };

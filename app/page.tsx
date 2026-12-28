@@ -67,10 +67,10 @@ async function getLatestRelease(): Promise<Release | null> {
 }
 
 // Get actual download count from Supabase
-async function getTotalDownloads(): Promise<number> {
+async function getTotalDownloads(): Promise<number|null> {
   try {
     const supabase = createPublicServerSupabase();
-    if (!supabase) return 0;
+    if (!supabase) return null;
 
     const { data, error } = await supabase
       .from("download_stats")
@@ -80,13 +80,13 @@ async function getTotalDownloads(): Promise<number> {
 
     if (error) {
       console.error("Download count error:", error.message);
-      return 0;
+      return null;
     }
 
     return Number(data.total_downloads);
   } catch (err) {
     console.warn("getTotalDownloads fallback exception:", err);
-    return 0;
+    return null;
   }
 }
 
@@ -150,7 +150,7 @@ export default async function Home() {
   const emergency = await independentRelease();
   const [databaseRelease, totalDownloads, dialogueResult, updateSettings] = await Promise.all([
     emergency ? Promise.resolve(null) : getLatestRelease(),
-    emergency ? withDeadline(getTotalDownloads(),0) : getTotalDownloads(),
+    emergency ? withDeadline(getTotalDownloads(),null) : getTotalDownloads(),
     emergency ? withDeadline(getPublishedDialoguePacks(),{packs:[],error:null}) : getPublishedDialoguePacks(),
     emergency ? Promise.resolve(null) : getPublicAppUpdateSettings(),
   ]);
@@ -310,7 +310,7 @@ export default async function Home() {
         </div>
 
         <div>
-          <strong>{totalDownloads.toLocaleString("en-IN")}</strong>
+          <strong>{totalDownloads?.toLocaleString("en-IN") ?? "—"}</strong>
           <span>Total APK Downloads</span>
         </div>
 

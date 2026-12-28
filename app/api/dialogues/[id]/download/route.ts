@@ -1,3 +1,4 @@
+import {countEvent} from "@/lib/website-analytics";
 import { NextResponse, after } from "next/server";
 import { createPublicServerSupabase } from "@/lib/supabase-public-server";
 import { isValidExternalDownloadUrl } from "@/lib/url-validator";
@@ -82,7 +83,7 @@ export async function GET(
     // Track pack downloads asynchronously without blocking redirect
     after(async () => {
       try {
-        await supabase.rpc("record_dialogue_download", { pack_id: pack.id });
+        await countEvent({name:"record_dialogue_download",args:{pack_id:pack.id}});
       } catch {
         // Non-blocking optional telemetry
       }
