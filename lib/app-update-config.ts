@@ -160,9 +160,8 @@ export async function getPublicAppUpdateSettings(): Promise<AppUpdateSettings> {
 
     // 2. Server-side fallback: If anon SELECT was blocked by Supabase RLS (e.g. migration not run yet),
     // safely read the public settings row using the server environment (Node.js runtime only)
-    const serviceKey = readCleanEnv("SUPABASE_SERVICE_ROLE_KEY");
-    const url =
-      readCleanEnv("SUPABASE_URL") || readCleanEnv("NEXT_PUBLIC_SUPABASE_URL");
+    const serviceKey = readCleanEnv("ACTIVEPAD_ALTERNATIVE_SERVICE_KEY");
+    const {websiteUrl:url}=await import("./website-project");
 
     if (serviceKey && url) {
       const { createClient } = await import("@supabase/supabase-js");

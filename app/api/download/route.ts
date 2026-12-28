@@ -1,20 +1,12 @@
+import {countEvent} from "@/lib/website-analytics";
 import { independentRelease } from "@/lib/continuity/release.mjs";
 import { NextResponse, after } from "next/server";
-import { createClient } from "@supabase/supabase-js";
+import {createPublicServerSupabase} from "@/lib/supabase-public-server";
 import { isValidExternalDownloadUrl } from "@/lib/url-validator";
 
 export const dynamic = "force-dynamic";
 
-function getSupabase() {
-  const url = process.env.NEXT_PUBLIC_SUPABASE_URL;
-  const key = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY;
-
-  if (!url || !key) return null;
-
-  return createClient(url, key, {
-    auth: { persistSession: false, autoRefreshToken: false },
-  });
-}
+const getSupabase=createPublicServerSupabase;
 
 function renderUnavailableHtml(reason?: string) {
   return `<!DOCTYPE html>
@@ -169,18 +161,7 @@ export async function GET(request: Request) {
 
     // 2. Count download click asynchronously before user redirect
     after(async () => {
-      for (let attempt = 1; attempt <= 3; attempt++) {
-        try {
-          const { error: countError } = await supabase.rpc("record_apk_download");
-          if (!countError) break;
-          console.warn(`Download counter attempt ${attempt} warning:`, countError.message);
-        } catch (rpcErr) {
-          console.warn(`Download counter attempt ${attempt} exception:`, rpcErr);
-        }
-        if (attempt < 3) {
-          await new Promise((r) => setTimeout(r, 600));
-        }
-      }
+      try{await countEvent({name:"record_apk_download",args:{}})}catch{console.warn("APK counter unavailable")}
     });
 
     // 3. Support JSON query if requested via ?format=json

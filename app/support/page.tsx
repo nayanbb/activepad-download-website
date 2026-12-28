@@ -13,7 +13,9 @@ import {
   Music2,
   Instagram,
 } from "lucide-react";
-import { supabase } from "@/lib/supabase";
+import { websiteUrl, websitePublishableKey } from "@/lib/website-project";
+import {createClient} from "@supabase/supabase-js";
+const supabase=createClient(websiteUrl,websitePublishableKey,{auth:{persistSession:false,autoRefreshToken:false,detectSessionInUrl:false}});
 import AdsterraBanner from "@/components/ads/AdsterraBanner";
 
 export default function Support() {
